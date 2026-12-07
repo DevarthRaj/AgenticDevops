@@ -17,9 +17,9 @@ Instructions and living progress tracker for AI coding agents and team members w
 - **Completed Changes:**
   - **Module 1 (`shared/`):** Implemented `shared/config.py`, `shared/schemas.py`, `shared/interfaces.py`, `shared/llm_client.py`, and `shared/__init__.py` (39 passing unit tests in `tests/test_shared.py`).
   - **Module 2 (`integrations/jira_client.py`):** Implemented `JiraAdapter` with placeholder-aware `dry_run` auto-fallback, Epic/Story/Incident creation, status transitions, audit comments, and offline tests (`tests/test_jira_client.py`).
-  - `[PLACEHOLDER — Add next completed modules, files changed, and test counts here]`
+  - **Module 3 (`shared/memory/`):** Implemented `schemas.py` (`ContextEntry`, `StreamEvent`, `StreamEventType`, `StreamMessage`), `store.py` (`MemoryBackend` protocol, `InMemoryBackend`, `RedisMemoryBackend`, `SharedMemoryClient`, `build_backend`), key namespacing (`agentops:run:{run_id}:context:{agent_id}:{key}`), mandatory context TTLs, secret-field rejection, typed stream publish/read/pending/ack with no stream TTLs, and `redis>=5.0.0` + `redis_url`/`memory_context_ttl_seconds` settings. 31 offline tests in `tests/test_shared_memory.py` (93 total).
 - **Current Status / Next Step:**
-  - `[PLACEHOLDER — e.g., Building shared/memory/ Redis store & Streams contracts]`
+  - Module 3 complete. Next: Module 4 — SQLite durable store plus idempotent Redis→SQLite write-back worker (`XACK` only after commit).
 
 ### Track B — Code, CI/CD & Delivery
 - **Member:** `<Member Name & Roll No>`

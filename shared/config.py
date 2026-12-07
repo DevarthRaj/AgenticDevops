@@ -33,6 +33,9 @@ DEFAULT_FAST_MODEL = "meta-llama/llama-3.3-70b-instruct:free"
 
 DEFAULT_JIRA_PROJECT_KEY = "AGOPS"
 DEFAULT_SQLITE_DB_PATH = "./agentops_state.db"
+DEFAULT_REDIS_URL = "redis://localhost:6379/0"
+# Working context is temporary by design; 24 hours outlives any single run.
+DEFAULT_MEMORY_CONTEXT_TTL_SECONDS = 86400
 
 
 class Settings(BaseSettings):
@@ -59,6 +62,12 @@ class Settings(BaseSettings):
 
     # --- Orchestrator persistence ---
     sqlite_db_path: str = DEFAULT_SQLITE_DB_PATH
+
+    # --- Shared memory (Redis working context + typed stream events) ---
+    # Redis is optional: standalone mode and offline tests use the in-memory
+    # backend, so a missing server never blocks Track A development.
+    redis_url: str = DEFAULT_REDIS_URL
+    memory_context_ttl_seconds: int = DEFAULT_MEMORY_CONTEXT_TTL_SECONDS
 
     # --- Isolation switch ---
     agentops_mode: AgentOpsMode = "standalone"

@@ -48,6 +48,7 @@ pytest-mock==3.17.0
 python-dotenv==1.2.4
 python-multipart==0.0.34
 pyyaml==6.0.4
+redis>=5.0.0
 requests==2.34.2
 requests-oauthlib==2.0.0
 requests-toolbelt==1.0.0
