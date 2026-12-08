@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AgentOps workflow dashboard</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #f2f5f9; color: #142137; font: 16px/1.55 system-ui; }
+  main { max-width: 68rem; margin: auto; padding: 2rem 1rem; }
+  h1, h2, h3, p { margin: 0 0 .7rem; }
+  form, .card { background: white; padding: 1rem; border: 1px solid #d3dbe7;
+    border-radius: .75rem; margin: 0 0 1rem; }
+  label { display: block; font-weight: 600; }
+  textarea, select, button { font: inherit; padding: .45rem .7rem; margin-top: .35rem;
+    border: 1px solid #8b9ab1; border-radius: .4rem; }
+  textarea { width: 100%; resize: vertical; }
+  button { cursor: pointer; color: white; background: #15479b; margin-right: .4rem; }
+  button.secondary { color: #17365f; background: white; }
+  #hitl-popups { position: fixed; bottom: 1rem; right: 1rem; width: min(27rem, calc(100vw - 2rem));
+    max-height: 70vh; overflow: auto; z-index: 10; padding: .25rem; }
+  .toast { box-shadow: 0 6px 22px #10234133; }
+  details { margin-bottom: .5rem; }
+  pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+  #error { color: #a0172b; }
+</style>
+</head>
+<body>
+<main>
+  <h1>AgentOps</h1>
+  <form id="submit">
+    <label for="requirement">Requirement or incident</label>
+    <textarea id="requirement" required></textarea>
+    <select id="kind" aria-label="Work type"><option>feature</option><option>incident</option></select>
+    <button type="submit">Start workflow</button>
+  </form>
+  <p id="error" role="alert"></p>
+  <h2>Workflow runs</h2>
+  <div id="runs"></div>
+</main>
+<aside id="hitl-popups" aria-label="Pending human decisions" aria-live="polite"></aside>
+<script>
+  const byId = id => document.getElementById(id);
+  const names = {
+    gate_1_plan: "Approve plan", gate_2_merge: "Approve merge", gate_3_deploy: "Approve deployment"
+  };
+  const cards = new Map();
+
+  function add(parent, tag, content) {
+    const element = document.createElement(tag);
+    element.textContent = content;
+    parent.append(element);
+    return element;
+  }
+
+  async function api(url, body) {
+    const response = await fetch(url, body ? {
+      method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)
+    } : undefined);
+    const value = await response.json();
+    if (!response.ok) throw new Error(
+      typeof value.detail === "string" ? value.detail : "The request could not be completed."
+    );
+    return value;
+  }
+
+  function showError(error) { byId("error").textContent = error.message; }
+
+  function popup(run, pending, key) {
+    const card = add(byId("hitl-popups"), "form", "");
+    card.className = "card toast";
+    add(card, "h3", pending.questions ? "Clarification needed" : names[pending.gate]);
+    add(card, "p", run.requirement);
+    if (pending.questions) {
+      const list = add(card, "ul", "");
+      for (const question of pending.questions) add(list, "li", question);
+    } else {
+      const facts = add(card, "details", "");
+      add(facts, "summary", "Review details");
+      add(facts, "pre", JSON.stringify(pending.detail, null, 2));
+    }
+    const label = add(card, "label", pending.questions ? "Answer" : "Review comments");
+    const input = add(label, "textarea", "");
+    input.rows = 2;
+    const submit = async (event, approved) => {
+      event.preventDefault();
+      if (pending.questions && !input.value.trim()) {
+        input.reportValidity();
+        return;
+      }
+      const buttons = [...card.querySelectorAll("button")];
+      buttons.forEach(button => { button.disabled = true; });
+      try {
+        await api("/api/runs/" + encodeURIComponent(run.thread_id) + "/review", {
+          pending_id: pending.id, approved,
+          ...(pending.questions ? {answer: input.value} : {comments: input.value})
+        });
+        card.remove();
+        cards.delete(key);
+        byId("error").textContent = "";
+        await refresh();
+      } catch (error) { showError(error); }
+      finally { buttons.forEach(button => { button.disabled = false; }); }
+    };
+    const approve = add(card, "button", pending.questions ? "Submit" : "Approve");
+    approve.type = "submit";
+    card.addEventListener("submit", event => submit(event, pending.questions ? null : true));
+    if (pending.questions) input.required = true;
+    else {
+      const reject = add(card, "button", "Reject");
+      reject.type = "button";
+      reject.className = "secondary";
+      reject.addEventListener("click", event => submit(event, false));
+    }
+    cards.set(key, card);
+  }
+
+  let refreshing = false;
+  async function refresh() {
+    if (refreshing) return;
+    refreshing = true;
+    try {
+      const runs = await api("/api/runs");
+      byId("runs").replaceChildren();
+      const active = new Set();
+      for (const run of runs) {
+        const row = add(byId("runs"), "article", "");
+        row.className = "card";
+        add(row, "h3", run.requirement);
+        add(row, "p", run.status.replaceAll("_", " "));
+        if (run.pending) {
+          const key = run.thread_id + ":" + run.pending.id;
+          active.add(key);
+          if (!cards.has(key)) popup(run, run.pending, key);
+        }
+      }
+      for (const [key, card] of cards) if (!active.has(key)) {
+        card.remove();
+        cards.delete(key);
+      }
+    } finally { refreshing = false; }
+  }
+
+  byId("submit").addEventListener("submit", async event => {
+    event.preventDefault();
+    try {
+      await api("/api/runs", {requirement: byId("requirement").value, source_type: byId("kind").value});
+      event.target.reset();
+      byId("error").textContent = "";
+      await refresh();
+    } catch (error) { showError(error); }
+  });
+  refresh().catch(showError);
+  setInterval(() => refresh().catch(showError), 2000);
+</script>
+</body>
+</html>

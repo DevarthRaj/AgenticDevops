@@ -16,10 +16,13 @@ Instructions and living progress tracker for AI coding agents and team members w
 - **Latest Commit:** `<commit-hash / date> — <commit-message>`
 - **Completed Changes:**
   - **Module 1 (`shared/`):** Implemented `shared/config.py`, `shared/schemas.py`, `shared/interfaces.py`, `shared/llm_client.py`, and `shared/__init__.py` (39 passing unit tests in `tests/test_shared.py`).
-  - **Module 2 (`integrations/jira_client.py`):** Implemented `JiraAdapter` with placeholder-aware `dry_run` auto-fallback, Epic/Story/Incident creation, status transitions, audit comments, and offline tests (`tests/test_jira_client.py`).
+  - **Module 2 (`integrations/jira_client.py`):** Implemented `JiraAdapter` with explicit `dry_run=True` for offline use, Epic/Story/Incident creation, status transitions, audit comments, and offline tests (`tests/test_jira_client.py`).
   - **Module 3 (`shared/memory/`):** Implemented `schemas.py` (`ContextEntry`, `StreamEvent`, `StreamEventType`, `StreamMessage`), `store.py` (`MemoryBackend` protocol, `InMemoryBackend`, `RedisMemoryBackend`, `SharedMemoryClient`, `build_backend`), key namespacing (`agentops:run:{run_id}:context:{agent_id}:{key}`), mandatory context TTLs, secret-field rejection, typed stream publish/read/pending/ack with no stream TTLs, and `redis>=5.0.0` + `redis_url`/`memory_context_ttl_seconds` settings. 31 offline tests in `tests/test_shared_memory.py` (93 total).
+  - **Module 4:** Added SQLite workflow, event, gate and context storage, restart replay and snapshot recovery, and an offline environment template. Seven new offline tests in tests/test_orchestrator_persistence.py (100 total).
+  - **Module 5:** Added conversation intake, scoped planning context, clarification and Jira sync with a standalone fallback. Three new offline tests in tests/test_plan_agent.py (103 total).
+  - **Module 6:** Added the SQLite-checkpointed LangGraph workflow, offline delivery stubs, FastAPI dashboard, and floating clarification and approval cards. Six new offline graph and API tests (109 total).
 - **Current Status / Next Step:**
-  - Module 3 complete. Next: Module 4 — SQLite durable store plus idempotent Redis→SQLite write-back worker (`XACK` only after commit).
+  - Modules 4-6 verified in isolation. The full offline suite has 109 passing tests and Ruff is clean. Cross-track integration remains a separate step.
 
 ### Track B — Code, CI/CD & Delivery
 - **Member:** `<Member Name & Roll No>`

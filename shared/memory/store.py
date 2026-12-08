@@ -228,6 +228,8 @@ class MemoryBackend(Protocol):
         group: str,
         consumer: str,
         count: int = 10,
+        *,
+        replay: bool = False,
     ) -> list[tuple[str, dict[str, str]]]:
         """Deliver up to ``count`` never-delivered entries to ``consumer``."""
         ...
@@ -316,12 +318,25 @@ class InMemoryBackend:
         group: str,
         consumer: str,
         count: int = 10,
+        *,
+        replay: bool = False,
     ) -> list[tuple[str, dict[str, str]]]:
         with self._lock:
             state = self._groups.get((stream, group))
             if state is None:
                 raise LookupError(f"consumer group {group!r} does not exist on {stream!r}")
             entries = self._streams.get(stream, [])
+            if replay:
+                owned = {
+                    message_id
+                    for message_id, entry in state.pending.items()
+                    if entry.consumer == consumer
+                }
+                return [
+                    (message_id, dict(fields))
+                    for message_id, fields in entries
+                    if message_id in owned
+                ][:count]
             delivered: list[tuple[str, dict[str, str]]] = []
             while state.delivered < len(entries) and len(delivered) < count:
                 message_id, fields = entries[state.delivered]
@@ -442,8 +457,11 @@ class RedisMemoryBackend:
         group: str,
         consumer: str,
         count: int = 10,
+        *,
+        replay: bool = False,
     ) -> list[tuple[str, dict[str, str]]]:
-        response = self._client.xreadgroup(group, consumer, {stream: ">"}, count=count)
+        cursor = "0" if replay else ">"
+        response = self._client.xreadgroup(group, consumer, {stream: cursor}, count=count)
         if not response:
             return []
         _, entries = response[0]
@@ -631,8 +649,10 @@ class SharedMemoryClient:
         group: str,
         consumer: str,
         count: int = 10,
+        *,
+        replay: bool = False,
     ) -> list[StreamMessage]:
-        """Deliver new events to ``consumer``; entries stay pending until acked."""
+        """Deliver new events or replay pending events owned by this consumer."""
         if count <= 0:
             raise ValueError("count must be positive")
         rows = self.backend.xreadgroup(
@@ -640,6 +660,7 @@ class SharedMemoryClient:
             _require_text(group, "group"),
             _require_text(consumer, "consumer"),
             count=count,
+            **({"replay": True} if replay else {}),
         )
         messages: list[StreamMessage] = []
         for message_id, fields in rows:
