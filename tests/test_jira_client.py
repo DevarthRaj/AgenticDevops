@@ -139,7 +139,7 @@ def test_create_story_honours_custom_epic_link_field(settings: Settings, jira_mo
 
     adapter.create_story(UserStory(summary="Team-managed project"), epic_key="AGOPS-9")
 
-    assert fields_of(jira_mock)["parent"] == "AGOPS-9"
+    assert fields_of(jira_mock)["parent"] == {"key": "AGOPS-9"}
 
 
 def test_story_without_criteria_has_no_criteria_heading(

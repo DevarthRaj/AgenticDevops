@@ -124,7 +124,9 @@ class JiraAdapter:
             "labels": self._labels(story.risk_level),
         }
         if epic_key:
-            fields[self.epic_link_field] = epic_key
+            fields[self.epic_link_field] = (
+                {"key": epic_key} if self.epic_link_field == "parent" else epic_key
+            )
 
         issue = self._request(
             "create story", self.client.create_issue, fields=fields, prefetch=False

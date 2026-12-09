@@ -46,7 +46,7 @@ class ConversationAnalyzer:
                 f"requirements.\n{data}",
                 Intake,
                 task="fast",
-                max_tokens=512,
+                max_tokens=2048,
             )
 
         text = requirement.strip()
@@ -134,7 +134,7 @@ class PlanAgent:
                 f"Ask focused questions if any blockers remain.\n{data}",
                 PlanArtifact,
                 task="plan",
-                max_tokens=1024,
+                max_tokens=3072,
             )
         else:
             title = (clarifications.strip() or intake.intent)[:120]
