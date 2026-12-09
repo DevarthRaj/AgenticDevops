@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from os import getenv
 from pathlib import Path
 from threading import Event, Thread
 
@@ -11,7 +12,11 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
+from agents.plan_agent import PlanAgent
+from integrations.jira_client import JiraAdapter
 from orchestrator.graph import Workflow
+from shared.config import DEFAULT_OPENROUTER_API_KEY, get_settings
+from shared.llm_client import LLMError, OpenRouterClient
 
 _PAGE = Path(__file__).with_name("dashboard.html")
 
@@ -28,11 +33,50 @@ class Review(BaseModel):
     answer: str | None = None
 
 
+def service_status(service: Workflow | None = None) -> dict:
+    settings = get_settings()
+    planner = service.planner if service is not None else None
+    jira = getattr(planner, "jira", None)
+    openrouter_ready = settings.openrouter_api_key.strip() not in {
+        "", DEFAULT_OPENROUTER_API_KEY,
+    }
+    return {
+        "OPENROUTER_API_KEY": "configured" if openrouter_ready else "missing or placeholder",
+        "JIRA_API_TOKEN": "configured" if settings.jira_configured else "Jira settings incomplete",
+        "OpenRouter": "live" if getattr(planner, "llm", None) is not None else "offline",
+        "Jira": "live" if jira is not None and not jira.dry_run else "dry-run",
+        "Memory": type(service.memory.backend).__name__ if service else "InMemoryBackend",
+        "SQLite": "local",
+        "GitHub and deployment": "simulated",
+    }
+
+
+def _build_workflow() -> Workflow:
+    if getenv("AGENTOPS_LIVE_PLANNING") != "1":
+        return Workflow()
+
+    settings = get_settings()
+    status = service_status()
+    if status["OPENROUTER_API_KEY"] != "configured" or not settings.jira_configured:
+        raise RuntimeError("Live planning requires OpenRouter and Jira settings in .env")
+
+    workflow = Workflow(settings=settings)
+    workflow.planner = PlanAgent(
+        settings=settings,
+        llm=OpenRouterClient(settings=settings),
+        jira=JiraAdapter(settings=settings, epic_link_field="parent"),
+        memory=workflow.memory,
+    )
+    return workflow
+
+
 def create_app(workflow: Workflow | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        service = workflow if workflow is not None else Workflow()
+        service = workflow if workflow is not None else _build_workflow()
         app.state.workflow = service
+        for name, status in service_status(service).items():
+            print(f"{name}: {status}", flush=True)
         stop = Event()
         service.worker.restore_context()
         background = Thread(target=service.worker.run, args=(stop,), daemon=True)
@@ -51,6 +95,10 @@ def create_app(workflow: Workflow | None = None) -> FastAPI:
     def dashboard() -> str:
         return _PAGE.read_text(encoding="utf-8")
 
+    @app.get("/api/status")
+    def status(request: Request) -> dict:
+        return service_status(request.app.state.workflow)
+
     @app.get("/api/runs")
     def list_runs(request: Request) -> list[dict]:
         return request.app.state.workflow.list()
@@ -59,6 +107,11 @@ def create_app(workflow: Workflow | None = None) -> FastAPI:
     def submit(body: Submission, request: Request) -> dict:
         try:
             return request.app.state.workflow.start(body.requirement, body.source_type)
+        except LLMError as exc:
+            raise HTTPException(
+                status_code=502,
+                detail="OpenRouter did not return a usable plan. Try again or change the model.",
+            ) from exc
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -69,6 +122,20 @@ def create_app(workflow: Workflow | None = None) -> FastAPI:
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="Run not found") from exc
 
+    @app.post("/api/runs/{run_id}/retry-planning")
+    def retry_planning(run_id: str, request: Request) -> dict:
+        try:
+            return request.app.state.workflow.retry_planning(run_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Run not found") from exc
+        except LLMError as exc:
+            raise HTTPException(
+                status_code=502,
+                detail="OpenRouter still did not return a usable plan.",
+            ) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
     @app.post("/api/runs/{run_id}/review")
     def review(run_id: str, body: Review, request: Request) -> dict:
         try:
@@ -77,6 +144,11 @@ def create_app(workflow: Workflow | None = None) -> FastAPI:
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="Run not found") from exc
+        except LLMError as exc:
+            raise HTTPException(
+                status_code=502,
+                detail="OpenRouter did not return a usable plan. Try again or change the model.",
+            ) from exc
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 

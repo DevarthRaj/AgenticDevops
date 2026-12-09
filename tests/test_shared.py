@@ -543,3 +543,10 @@ def test_client_is_lazy_until_first_call() -> None:
     assert client.plan_model == DEFAULT_PLAN_MODEL
     assert client.fast_model == DEFAULT_FAST_MODEL
     client.close()  # must be a no-op when the client was never built
+
+
+def test_structured_retries_empty_completion() -> None:
+    client, fake = build_client([None, '{"epic_title": "Readiness"}'], max_retries=1)
+
+    assert client.structured("Plan a readiness check", PlanArtifact).epic_title == "Readiness"
+    assert len(fake.calls) == 2

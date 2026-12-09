@@ -8,6 +8,7 @@ from collections.abc import Callable
 from threading import RLock
 from uuid import uuid4
 
+from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
@@ -91,7 +92,13 @@ class Workflow:
         self.monitor = monitor
         self.lock = RLock()
         self.connection = sqlite3.connect(settings.sqlite_db_path, check_same_thread=False)
-        self.graph = self._build_graph(SqliteSaver(self.connection))
+        serializer = JsonPlusSerializer(
+            allowed_msgpack_modules=[
+                ("shared.schemas", "GateType"),
+                ("shared.schemas", "WorkflowStatus"),
+            ],
+        )
+        self.graph = self._build_graph(SqliteSaver(self.connection, serde=serializer))
 
     def close(self) -> None:
         self.connection.close()
@@ -300,6 +307,11 @@ class Workflow:
             return {
                 **snapshot.values,
                 "pending": {**pending.value, "id": pending.id} if pending else None,
+                "can_retry_planning": pending is None and any(
+                    task.name == "plan_work"
+                    and str(task.error).startswith(("LLMError(", "StructuredOutputError("))
+                    for task in snapshot.tasks
+                ),
             }
 
     def list(self) -> list[dict]:
@@ -307,8 +319,15 @@ class Workflow:
 
     def _sync(self, run_id: str) -> dict:
         result = self.get(run_id)
-        self.store.save_run(validate_state({k: v for k, v in result.items() if k != "pending"}))
+        self.store.save_run(validate_state(result))
         return result
+
+    def retry_planning(self, run_id: str) -> dict:
+        with self.lock:
+            if not self.get(run_id)["can_retry_planning"]:
+                raise ValueError("this run has no failed planning step to retry")
+            self.graph.invoke(None, self._config(run_id))
+            return self._sync(run_id)
 
     def resume(self, run_id: str, pending_id: str, response: dict) -> dict:
         reject_secrets(response)

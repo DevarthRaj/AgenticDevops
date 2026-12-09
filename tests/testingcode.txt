@@ -1,0 +1,5 @@
+STANDALONE TESTING
+
+$env:AGENTOPS_MODE = "standalone"
+.\.venv\Scripts\python.exe -m ruff check .
+.\.venv\Scripts\python.exe -m pytest -q

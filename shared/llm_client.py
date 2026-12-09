@@ -49,6 +49,10 @@ class LLMError(RuntimeError):
     """Base class for failures raised by :class:`OpenRouterClient`."""
 
 
+class _EmptyCompletionError(LLMError):
+    """A completion contained no usable message."""
+
+
 class StructuredOutputError(LLMError):
     """The model never returned JSON that validated against the schema."""
 
@@ -215,12 +219,16 @@ class OpenRouterClient:
         last_error: BaseException | None = None
 
         for attempt in range(1, attempts + 1):
-            content = self._chat(
-                messages,
-                model=resolved_model,
-                max_tokens=max_tokens,
-                temperature=temperature,
-            )
+            try:
+                content = self._chat(
+                    messages,
+                    model=resolved_model,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                )
+            except _EmptyCompletionError as exc:
+                last_error = exc
+                continue
             try:
                 return schema.model_validate_json(extract_json_object(content))
             except ValueError as exc:  # includes pydantic.ValidationError
@@ -284,7 +292,7 @@ class OpenRouterClient:
     def _content(response: Any) -> str:
         choices = getattr(response, "choices", None)
         if not choices:
-            raise LLMError("OpenRouter returned no choices")
+            raise _EmptyCompletionError("OpenRouter returned no choices")
         message = getattr(choices[0], "message", None)
         content = getattr(message, "content", None)
         if isinstance(content, list):
@@ -292,7 +300,7 @@ class OpenRouterClient:
                 part.get("text", "") for part in content if isinstance(part, dict)
             )
         if not isinstance(content, str) or not content.strip():
-            raise LLMError("OpenRouter returned an empty message")
+            raise _EmptyCompletionError("OpenRouter returned an empty message")
         return content.strip()
 
     @staticmethod
