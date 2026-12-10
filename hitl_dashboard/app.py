@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
+from configparser import ConfigParser
 from contextlib import asynccontextmanager
 from os import getenv
 from pathlib import Path
@@ -19,6 +20,7 @@ from shared.config import DEFAULT_OPENROUTER_API_KEY, get_settings
 from shared.llm_client import LLMError, OpenRouterClient
 
 _PAGE = Path(__file__).with_name("dashboard.html")
+_REPO_ROOT = _PAGE.parent.parent
 
 
 class Submission(BaseModel):
@@ -51,8 +53,18 @@ def service_status(service: Workflow | None = None) -> dict:
     }
 
 
+def _live_planning_enabled() -> bool:
+    override = getenv("AGENTOPS_LIVE_PLANNING")
+    if override is not None:
+        return override == "1"
+
+    config = ConfigParser()
+    config.read([_REPO_ROOT / "track-a.ini", _REPO_ROOT / "track-a.local.ini"], encoding="utf-8")
+    return config.getboolean("track_a", "live_planning", fallback=False)
+
+
 def _build_workflow() -> Workflow:
-    if getenv("AGENTOPS_LIVE_PLANNING") != "1":
+    if not _live_planning_enabled():
         return Workflow()
 
     settings = get_settings()

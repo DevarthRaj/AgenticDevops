@@ -12,7 +12,6 @@ else
 fi
 
 export AGENTOPS_MODE=standalone
-export AGENTOPS_LIVE_PLANNING=0
 if [[ "${1:-run}" == run && "${2:-}" == --live ]]; then
   export AGENTOPS_LIVE_PLANNING=1
 fi

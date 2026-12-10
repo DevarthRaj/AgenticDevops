@@ -3,3 +3,16 @@ STANDALONE TESTING
 $env:AGENTOPS_MODE = "standalone"
 .\.venv\Scripts\python.exe -m ruff check .
 .\.venv\Scripts\python.exe -m pytest -q
+
+
+TESTING FILES
+.\.venv\Scripts\python.exe -m pytest --collect-only -q
+
+Clear SQlite DB
+
+foreach ($file in 'agentops_state.db', 'agentops_state.db-wal', 'agentops_state.db-shm') {
+    if (Test-Path -LiteralPath $file) {
+        Remove-Item -LiteralPath $file
+    }
+}
+
