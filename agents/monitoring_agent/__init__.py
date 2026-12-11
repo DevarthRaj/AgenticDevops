@@ -8,16 +8,13 @@ Typical usage:
 
     from agents.monitoring_agent import MonitoringAgent
     agent = MonitoringAgent(memory=shared_memory_client, jira=jira_adapter)
-    incident = agent.check_anomalies(run_id, service_name)
-    if incident:
-        agent.report_incident(incident)
+    incident = agent.check_logs(run_id, service_name, log_entries)
 """
 
 from __future__ import annotations
 
-from typing import Any, Optional
+from shared.memory import StreamEvent, StreamEventType
 
-from shared.memory import SharedMemoryClient, StreamEvent, StreamEventType
-from shared.schemas import IncidentReport, RiskLevel
+from .monitor import MonitoringAgent
 
 __all__ = ["MonitoringAgent", "StreamEvent", "StreamEventType"]

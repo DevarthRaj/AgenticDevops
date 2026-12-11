@@ -66,6 +66,7 @@ class Settings(BaseSettings):
     # --- Shared memory (Redis working context + typed stream events) ---
     # Redis is optional: standalone mode and offline tests use the in-memory
     # backend, so a missing server never blocks Track A development.
+    redis_enabled: bool = False
     redis_url: str = DEFAULT_REDIS_URL
     memory_context_ttl_seconds: int = DEFAULT_MEMORY_CONTEXT_TTL_SECONDS
 

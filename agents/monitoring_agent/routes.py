@@ -16,12 +16,10 @@ Typical usage in the orchestrator setup:
 
 from __future__ import annotations
 
-from typing import Any, Optional
+from typing import Any
 
-from shared.config import Settings, get_settings
-from shared.memory import SharedMemoryClient
-from shared.schemas import IncidentReport
 from orchestrator.graph import validate_state
+from shared.schemas import IncidentReport
 
 from .monitor import MonitoringAgent
 
@@ -44,7 +42,7 @@ def build_monitor_callback(
         A callable that the orchestrator can pass as the ``monitor`` parameter.
     """
 
-    def _monitor_callback(state: dict) -> Optional[IncidentReport]:
+    def _monitor_callback(state: dict) -> IncidentReport | None:
         validated = validate_state(state)
         return monitoring_agent.monitor_callback(validated)
 
@@ -55,7 +53,7 @@ def integrate_into_workflow(
     workflow: Any,
     *,
     monitoring_agent: MonitoringAgent,
-    jira: Optional[Any] = None,
+    jira: Any | None = None,
 ) -> Any:
     """Wire a :class:`MonitoringAgent` into an existing :class:`orchestrator.graph.Workflow`.
 

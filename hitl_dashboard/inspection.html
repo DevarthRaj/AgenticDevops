@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AgentOps inspection</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #eaf5fa; color: #112d3e; font: 15px/1.55 system-ui; }
+  nav { display: flex; gap: .6rem; flex-wrap: wrap; padding: 1rem max(1rem, 5vw);
+    background: #dceff8; border-bottom: 1px solid #c9dee9; }
+  nav a { color: #112d3e; padding: .35rem .7rem; border-radius: .35rem; text-decoration: none; }
+  nav a[aria-current], nav a:hover { background: white; }
+  main { max-width: 81rem; padding: 1.5rem 1rem; margin: auto; }
+  h1, h2, h3, p { margin: 0 0 .6rem; }
+  header, .panel { margin-bottom: 1rem; }
+  .panel { padding: 1rem; background: white; border: 1px solid #c9dee9; border-radius: .5rem; }
+  .tools { display: flex; align-items: center; flex-wrap: wrap; gap: .65rem; margin-bottom: .55rem; }
+  select, button { font: inherit; border: 1px solid #8b9ab1; border-radius: .35rem; padding: .35rem .65rem; }
+  button { background: #00645f; color: white; cursor: pointer; }
+  summary { cursor: pointer; font-weight: 650; overflow-wrap: anywhere; }
+  details { margin-top: .45rem; border: 1px solid #c9dee9; border-radius: .35rem; padding: .65rem; }
+  pre { white-space: pre-wrap; overflow-wrap: anywhere; background: #edf7fb; padding: .65rem; }
+  .muted { color: #516879; }
+  .scroll { overflow: auto; max-height: 32rem; }
+  table { border-collapse: collapse; width: 100%; }
+  th, td { text-align: left; padding: .35rem .65rem; border-bottom: 1px solid #c9dee9; }
+</style>
+</head>
+<body data-view="__VIEW__">
+<nav aria-label="Dashboard pages">
+  <a href="/">Control Tower</a><a id="memory-link" href="/memory">Shared memory</a>
+  <a id="logs-link" href="/logs">Agent logs</a>
+</nav>
+<main>
+  <header><h1 id="heading"></h1><p class="muted" id="description"></p></header>
+  <div class="tools">
+    <button type="button" id="refresh">Refresh</button>
+    <label for="agent">Agent activity</label>
+    <select id="agent"><option value="">All agents</option></select>
+  </div>
+  <p role="status" id="status"></p>
+  <div id="results"></div>
+</main>
+<script src="/dashboard/inspection.js"></script>
+</body>
+</html>
