@@ -3,27 +3,38 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
+from configparser import ConfigParser
 from contextlib import asynccontextmanager
 from os import getenv
 from pathlib import Path
 from threading import Event, Thread
+from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel, Field
 
 from agents.plan_agent import PlanAgent
 from integrations.jira_client import JiraAdapter
-from orchestrator.graph import Workflow
+from orchestrator.graph import StandaloneDelivery, Workflow
+from orchestrator.persistence import reject_secrets
 from shared.config import DEFAULT_OPENROUTER_API_KEY, get_settings
 from shared.llm_client import LLMError, OpenRouterClient
 
+from .test_runs import CHECKS, UNAVAILABLE, DashboardChecks
+
 _PAGE = Path(__file__).with_name("dashboard.html")
+_REPO_ROOT = _PAGE.parent.parent
 
 
 class Submission(BaseModel):
     requirement: str = Field(min_length=1)
     source_type: str = "feature"
+
+
+class TestSelection(BaseModel):
+    scope: Literal["a", "b", "c", "integrated"]
+    mode: Literal["quality", "live"]
 
 
 class Review(BaseModel):
@@ -51,11 +62,27 @@ def service_status(service: Workflow | None = None) -> dict:
     }
 
 
-def _build_workflow() -> Workflow:
-    if getenv("AGENTOPS_LIVE_PLANNING") != "1":
-        return Workflow()
+def _track_config() -> ConfigParser:
+    config = ConfigParser()
+    config.read([_REPO_ROOT / "track-a.ini", _REPO_ROOT / "track-a.local.ini"], encoding="utf-8")
+    return config
 
-    settings = get_settings()
+
+def _live_planning_enabled(config: ConfigParser) -> bool:
+    override = getenv("AGENTOPS_LIVE_PLANNING")
+    if override is not None:
+        return override == "1"
+
+    return config.getboolean("track_a", "live_planning", fallback=False)
+
+
+def _build_workflow() -> Workflow:
+    config = _track_config()
+    settings = get_settings().model_copy(update={
+        "redis_enabled": config.getboolean("track_a", "redis_memory", fallback=False),
+    })
+    if not _live_planning_enabled(config):
+        return Workflow(settings=settings)
     status = service_status()
     if status["OPENROUTER_API_KEY"] != "configured" or not settings.jira_configured:
         raise RuntimeError("Live planning requires OpenRouter and Jira settings in .env")
@@ -75,6 +102,7 @@ def create_app(workflow: Workflow | None = None) -> FastAPI:
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         service = workflow if workflow is not None else _build_workflow()
         app.state.workflow = service
+        app.state.test_runs = DashboardChecks(get_settings())
         for name, status in service_status(service).items():
             print(f"{name}: {status}", flush=True)
         stop = Event()
@@ -95,9 +123,101 @@ def create_app(workflow: Workflow | None = None) -> FastAPI:
     def dashboard() -> str:
         return _PAGE.read_text(encoding="utf-8")
 
+    @app.get("/dashboard/console.js", include_in_schema=False)
+    def console_script() -> FileResponse:
+        return FileResponse(_PAGE.with_name("console.js"), media_type="text/javascript")
+
     @app.get("/api/status")
     def status(request: Request) -> dict:
         return service_status(request.app.state.workflow)
+
+
+    @app.get("/api/operations")
+    def operations(request: Request) -> dict:
+        service = request.app.state.workflow
+        llm = getattr(service.planner, "llm", None)
+        services = service_status(service)
+        redis_requested = service.settings.redis_enabled or not service.settings.is_standalone
+        services["Redis"] = (
+            "Selected" if services["Memory"] == "RedisMemoryBackend"
+            else "Unavailable at startup. Check REDIS_URL and restart the dashboard."
+            if redis_requested else "Disabled. Set redis_memory in track-a.local.ini."
+        )
+        services["SQLite path"] = service.settings.sqlite_db_path
+        return {
+            "services": services,
+            "agents": {
+                "plan": ["Wired", "Live LLM and Jira are selected independently of delivery."
+                         if llm is not None else "Local planning with Jira dry run."],
+                "code": ["Simulated", "Standalone delivery supplies a demo change."]
+                if isinstance(service.coder, StandaloneDelivery)
+                else ["Wired", type(service.coder).__name__],
+                "cicd": ["Simulated", "Validation and deployment use standalone delivery."]
+                if isinstance(service.cicd, StandaloneDelivery)
+                else ["Wired", type(service.cicd).__name__],
+                "monitor": ["Unwired", "The workflow has no telemetry callback."]
+                if service.monitor is None else ["Wired", "Monitoring callback attached."],
+            },
+            "test_targets": [
+                {"scope": scope, "mode": mode, "reason": UNAVAILABLE.get((scope, mode))}
+                for scope in ("a", "b", "c", "integrated") for mode in ("quality", "live")
+            ],
+            "test_config": CHECKS,
+            "test": request.app.state.test_runs.snapshot(),
+        }
+
+    @app.get("/memory", response_class=HTMLResponse)
+    @app.get("/logs", response_class=HTMLResponse)
+    def inspection_page(request: Request) -> str:
+        page = _PAGE.with_name("inspection.html").read_text(encoding="utf-8")
+        return page.replace("__VIEW__", "memory" if request.url.path == "/memory" else "logs")
+
+    @app.get("/dashboard/inspection.js", include_in_schema=False)
+    def inspection_script() -> FileResponse:
+        return FileResponse(_PAGE.with_name("inspection.js"), media_type="text/javascript")
+
+    @app.get("/api/memory")
+    def inspect_memory(request: Request) -> dict:
+        service = request.app.state.workflow
+        records = service.memory.inspect_context()
+        entries = []
+        for entry in records[:250]:
+            record = entry.model_dump(mode="json")
+            try:
+                reject_secrets(record["value"])
+            except ValueError:
+                record["value"] = {"message": "Credential data withheld."}
+            entries.append(record)
+        return {
+            "backend": type(service.memory.backend).__name__,
+            "total": len(records),
+            "entries": entries,
+            **service.memory.access_snapshot(),
+        }
+
+    @app.get("/api/agent-logs")
+    def agent_logs(request: Request) -> list[dict]:
+        return request.app.state.workflow.activity.snapshot()
+
+    @app.post("/api/test-runs", status_code=202)
+    def start_test(body: TestSelection, request: Request) -> dict:
+        if request.headers.get("x-agentops-dashboard") != "1":
+            raise HTTPException(status_code=403, detail="Dashboard request header required.")
+        try:
+            request.app.state.test_runs.start(body.scope, body.mode)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {"state": "accepted"}
+
+    @app.post("/api/sqlite/clear")
+    def clear_sqlite(request: Request) -> dict:
+        if request.headers.get("x-agentops-dashboard") != "1":
+            raise HTTPException(status_code=403, detail="Dashboard request header required.")
+        try:
+            request.app.state.workflow.clear_database()
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {"state": "cleared"}
 
     @app.get("/api/runs")
     def list_runs(request: Request) -> list[dict]:

@@ -2,6 +2,7 @@
 __pycache__/
 *.pyc
 .env
+/track-a.local.ini
 *.db
 .pytest_cache/
 .ruff_cache/

@@ -75,6 +75,20 @@ class SQLitePersistence:
         finally:
             connection.close()
 
+    def clear_workflows(self) -> None:
+        """Clear AgentOps records and LangGraph checkpoints in one transaction."""
+        with self.transaction() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            tables = {row[0] for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            )}
+            for table in (
+                "checkpoints", "writes", "workflow_runs", "gate_approvals",
+                "committed_events", "context_snapshots",
+            ):
+                if table in tables:
+                    connection.execute(f'DELETE FROM "{table}"')
+
     def save_run(self, state: AgentOpsState) -> None:
         reject_secrets(state)
         with self.transaction() as connection:

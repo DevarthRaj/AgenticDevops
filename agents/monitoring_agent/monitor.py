@@ -8,7 +8,7 @@ AgentOps orchestrator so the HITL workflow can pause and request human sign-off.
 from __future__ import annotations
 
 import logging
-from typing import Any, Optional
+from typing import Any
 
 from shared.memory import SharedMemoryClient, StreamEvent, StreamEventType
 from shared.schemas import IncidentReport, RiskLevel
@@ -34,7 +34,7 @@ class MonitoringAgent:
         self,
         memory: SharedMemoryClient,
         *,
-        jira: Optional[Any] = None,
+        jira: Any | None = None,
         redis_url: str = "redis://localhost:6379/0",
     ) -> None:
         self.memory = memory
@@ -46,7 +46,9 @@ class MonitoringAgent:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _format_prometheus_query(metric: str, service: str, threshold: float, window: str = "5m") -> str:
+    def _format_prometheus_query(
+        metric: str, service: str, threshold: float, window: str = "5m"
+    ) -> str:
         """Build a Prometheus query string for a service metric above a threshold."""
         return (
             f'avg_over_time({metric}{{service="{service}"}}[{window}]) > {threshold}'
@@ -60,7 +62,7 @@ class MonitoringAgent:
         threshold: float,
         *,
         window: str = "5m",
-    ) -> Optional[IncidentReport]:
+    ) -> IncidentReport | None:
         """Query Prometheus and return an IncidentReport if the threshold is breached.
 
         In standalone/offline mode this evaluates a simulated result; in integrated
@@ -78,7 +80,9 @@ class MonitoringAgent:
             severity=RiskLevel.HIGH,
             service_name=service,
             metric_log_evidence=f"{metric} exceeded threshold {threshold} over {window}",
-            suggested_remediation=f"Investigate {metric} for {service}; check logs and resource usage",
+            suggested_remediation=(
+                f"Investigate {metric} for {service}; check logs and resource usage"
+            ),
         )
 
         self._publish_incident(run_id, incident)
@@ -104,7 +108,7 @@ class MonitoringAgent:
         run_id: str,
         service: str,
         log_entries: list[dict],
-    ) -> Optional[IncidentReport]:
+    ) -> IncidentReport | None:
         """Analyze log entries for error patterns and return an IncidentReport if found."""
         errors = self._find_error_patterns(log_entries)
         if not errors:
@@ -115,7 +119,9 @@ class MonitoringAgent:
             severity=RiskLevel.MEDIUM,
             service_name=service,
             metric_log_evidence="; ".join(errors[:5]),
-            suggested_remediation=f"Review logs for {service}; {len(errors)} error entries detected",
+            suggested_remediation=(
+                f"Review logs for {service}; {len(errors)} error entries detected"
+            ),
         )
 
         self._publish_incident(run_id, incident)
@@ -152,7 +158,7 @@ class MonitoringAgent:
     # Orchestrator callback (injected into the LangGraph workflow)
     # ------------------------------------------------------------------
 
-    def monitor_callback(self, state: dict) -> Optional[IncidentReport]:
+    def monitor_callback(self, state: dict) -> IncidentReport | None:
         """Called by the orchestrator's ``_monitor`` node.
 
         Reads the current run state and checks for anomalies. Returns an
@@ -169,7 +175,9 @@ class MonitoringAgent:
             return None
 
         # Pull the service name from context if available
-        context = self.memory.get_context(run_id, "monitoring_agent", "service_name")
+        context = self.memory.get_context(
+            run_id, "monitoring_agent", "service_name", actor="monitor"
+        )
         service = context.value["service_name"] if context else "unknown-service"
 
         # Check Prometheus thresholds (simulated in offline mode)

@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import math
 from datetime import datetime, timezone
-from threading import Event
+from threading import Event, RLock
 
 from shared.memory import SharedMemoryClient
 from shared.memory.store import context_key
@@ -33,8 +33,13 @@ class WriteBackWorker:
         self.stream = stream
         self.group = group
         self.consumer = consumer
+        self.lock = RLock()
 
     def flush_once(self, count: int = 10) -> int:
+        with self.lock:
+            return self._flush_once(count)
+
+    def _flush_once(self, count: int) -> int:
         self.memory.ensure_consumer_group(self.stream, self.group)
         messages = self.memory.read_events(
             self.stream, self.group, self.consumer, count, replay=True

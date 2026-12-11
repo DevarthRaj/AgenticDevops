@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import re
 from typing import Any, Literal, TypeVar
+from urllib.parse import urlsplit
 
 from openai import OpenAI
 from pydantic import BaseModel
@@ -234,7 +235,12 @@ class OpenRouterClient:
             except ValueError as exc:  # includes pydantic.ValidationError
                 last_error = exc
                 if attempt < attempts:
-                    messages.append({"role": "assistant", "content": content})
+                    # K3 requires reasoning_content in prior assistant messages.
+                    # Send the correction as a fresh request with the original prompt.
+                    if self._uses_kimi_k3(resolved_model):
+                        messages = messages[:2]
+                    else:
+                        messages.append({"role": "assistant", "content": content})
                     messages.append(
                         {
                             "role": "user",
@@ -270,6 +276,12 @@ class OpenRouterClient:
         messages.append({"role": "user", "content": prompt})
         return messages
 
+    def _uses_kimi_k3(self, model: str) -> bool:
+        host = urlsplit(self.settings.openrouter_base_url).hostname
+        return host in {"api.moonshot.ai", "api.moonshot.cn"} and model in {
+            "kimi-k3", "kimi-k3.1-pro", "kimi-k3.1-pro-highspeed",
+        }
+
     def _chat(
         self,
         messages: list[dict[str, str]],
@@ -278,12 +290,16 @@ class OpenRouterClient:
         max_tokens: int,
         temperature: float,
     ) -> str:
+        # Kimi K3 fixes temperature at 1.0 and rejects other values.
+        options: dict[str, Any] = {"temperature": temperature}
+        if self._uses_kimi_k3(model):
+            options = {"extra_body": {"reasoning_effort": "low"}}
         response = self.client.chat.completions.create(
             model=model,
             messages=messages,
             max_tokens=max_tokens,
-            temperature=temperature,
             timeout=self.timeout,
+            **options,
         )
         self.last_usage = self._usage_dict(getattr(response, "usage", None))
         return self._content(response)

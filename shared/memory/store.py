@@ -30,6 +30,7 @@ import logging
 import re
 import threading
 import time
+from collections import Counter, deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple, Protocol, runtime_checkable
@@ -491,7 +492,7 @@ class RedisMemoryBackend:
 
 
 def build_backend(settings: Settings | None = None) -> MemoryBackend:
-    """Pick a backend: Redis in integrated mode, in-memory everywhere else.
+    """Pick a backend: Redis when enabled or in integrated mode.
 
     The fallback is intentional. A demo on a laptop without Docker must still
     run, and offline tests must never depend on a live server. Integrated runs
@@ -499,7 +500,7 @@ def build_backend(settings: Settings | None = None) -> MemoryBackend:
     the degradation is visible instead of silent.
     """
     settings = settings or get_settings()
-    if settings.is_standalone:
+    if settings.is_standalone and not settings.redis_enabled:
         return InMemoryBackend()
 
     try:
@@ -544,6 +545,9 @@ class SharedMemoryClient:
             backend if backend is not None else build_backend(self.settings)
         )
         self.ttl_seconds = self.settings.memory_context_ttl_seconds
+        self._access_lock = threading.Lock()
+        self._access_counts: Counter[tuple[str, str]] = Counter()
+        self._recent_access: deque[dict] = deque(maxlen=250)
 
     # -- working context
     def set_context(
@@ -555,6 +559,7 @@ class SharedMemoryClient:
         *,
         version: int | None = None,
         ttl_seconds: int | None = None,
+        actor: str | None = None,
     ) -> ContextEntry:
         """Store a run-scoped context entry and return the persisted record.
 
@@ -593,23 +598,56 @@ class SharedMemoryClient:
             version=next_version,
         )
         self.backend.set(storage_key, entry.model_dump_json(), ttl_seconds=ttl)
+        self._record_access(actor, "write", run_id, key, 1)
         return entry
 
-    def get_context(self, run_id: str, agent_id: str, key: str) -> ContextEntry | None:
+    def get_context(
+        self, run_id: str, agent_id: str, key: str, *, actor: str | None = None
+    ) -> ContextEntry | None:
         """Return one context entry, or ``None`` when absent or expired."""
         raw = self.backend.get(context_key(run_id, agent_id, key))
-        if raw is None:
-            return None
-        return ContextEntry.model_validate_json(raw)
+        entry = ContextEntry.model_validate_json(raw) if raw is not None else None
+        self._record_access(actor, "read", run_id, key, int(entry is not None))
+        return entry
 
-    def list_run_context(self, run_id: str) -> list[ContextEntry]:
+    def list_run_context(self, run_id: str, *, actor: str | None = None) -> list[ContextEntry]:
         """Return every live context entry for a run, ordered by agent and key."""
+        entries = self._context_entries(context_pattern(run_id))
+        self._record_access(actor, "list", run_id, None, len(entries))
+        return sorted(entries, key=lambda entry: (entry.agent_id, entry.key))
+
+    def inspect_context(self) -> list[ContextEntry]:
+        """Read current entries without recording an agent access."""
+        entries = self._context_entries(f"{KEY_PREFIX}:run:*:{CONTEXT_SEGMENT}:*:*")
+        return sorted(entries, key=lambda entry: entry.updated_at, reverse=True)
+
+    def _context_entries(self, pattern: str) -> list[ContextEntry]:
         entries: list[ContextEntry] = []
-        for storage_key in self.backend.keys(context_pattern(run_id)):
+        for storage_key in self.backend.keys(pattern):
             raw = self.backend.get(storage_key)
             if raw is not None:
                 entries.append(ContextEntry.model_validate_json(raw))
-        return sorted(entries, key=lambda entry: (entry.agent_id, entry.key))
+        return entries
+
+    def _record_access(self, actor, operation, run_id, key, count):
+        if actor is None:
+            return
+        with self._access_lock:
+            self._access_counts[actor, operation] += 1
+            self._recent_access.appendleft({
+                "agent": actor, "operation": operation, "run_id": run_id,
+                "key": key, "entries": count, "at": utc_now(),
+            })
+
+    def access_snapshot(self) -> dict:
+        with self._access_lock:
+            return {
+                "counts": [
+                    {"agent": agent, "operation": operation, "count": count}
+                    for (agent, operation), count in sorted(self._access_counts.items())
+                ],
+                "recent": list(self._recent_access),
+            }
 
     # -- typed stream events
     def publish_event(self, stream: str, event: StreamEvent) -> str:

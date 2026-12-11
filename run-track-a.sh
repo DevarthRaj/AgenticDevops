@@ -12,7 +12,6 @@ else
 fi
 
 export AGENTOPS_MODE=standalone
-export AGENTOPS_LIVE_PLANNING=0
 if [[ "${1:-run}" == run && "${2:-}" == --live ]]; then
   export AGENTOPS_LIVE_PLANNING=1
 fi
@@ -23,6 +22,7 @@ tests=(
   tests/test_shared_memory.py
   tests/test_orchestrator_persistence.py
   tests/test_plan_agent.py
+  tests/test_plan_review_jira.py
   tests/test_orchestrator_graph.py
   tests/test_hitl_dashboard.py
 )

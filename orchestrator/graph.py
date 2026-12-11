@@ -29,6 +29,7 @@ from shared.schemas import (
     initial_state,
 )
 
+from .activity import AgentActivity
 from .persistence import SQLitePersistence, reject_secrets, validate_state
 from .writeback import EVENT_STREAM, WriteBackWorker
 
@@ -81,6 +82,8 @@ class Workflow:
         ):
             raise ValueError("integrated mode requires injected delivery and monitoring adapters")
 
+        self.activity = AgentActivity(settings)
+        self.settings = settings
         self.store = SQLitePersistence(settings.sqlite_db_path)
         self.memory = SharedMemoryClient(settings=settings)
         self.worker = WriteBackWorker(self.memory, self.store)
@@ -124,14 +127,14 @@ class Workflow:
         if isinstance(self.planner, PlanAgent):
             previous = state.get("plan")
             plan = self.planner.plan(
-                *args, run_id=state["thread_id"],
+                *args, run_id=state["thread_id"], sync_jira=False,
                 previous=None if previous is None else PlanArtifact.model_validate(previous),
             )
         else:
             plan = self.planner.generate_plan(*args)
         reject_secrets(plan.model_dump(mode="json"))
         self.memory.set_context(
-            state["thread_id"], "plan", "artifact", plan.model_dump(mode="json")
+            state["thread_id"], "plan", "artifact", plan.model_dump(mode="json"), actor="plan"
         )
         self._emit(state, StreamEventType.PLAN_CREATED, "plan", ambiguous=plan.needs_clarification)
         return {
@@ -171,6 +174,15 @@ class Workflow:
         )
         self._emit(state, event, "human")
         return self._review_update(state, decision, WorkflowStatus.CODING)
+
+    def _sync_approved_plan(self, state: AgentOpsState) -> AgentOpsState:
+        if not isinstance(self.planner, PlanAgent):
+            return {}
+        plan = self.planner.sync_jira(PlanArtifact.model_validate(state["plan"]))
+        record = plan.model_dump(mode="json")
+        reject_secrets(record)
+        self.memory.set_context(state["thread_id"], "plan", "artifact", record, actor="plan")
+        return {"plan": record}
 
     @staticmethod
     def _review_update(
@@ -243,14 +255,78 @@ class Workflow:
             "status": WorkflowStatus.COMPLETED,
         }
 
+
+    def _trace(self, node, agent, operation, fields, reason):
+        def run(state: AgentOpsState) -> AgentOpsState:
+            request = {field: state.get(field) for field in fields}
+            entry = self.activity.start(agent, operation, state["thread_id"], request)
+            try:
+                response = node(state)
+            except Exception as exc:
+                self.activity.finish(
+                    entry, {"error_type": type(exc).__name__},
+                    "The operation raised an error. Check service status and run details.",
+                    "failed",
+                )
+                raise
+            detail = reason(response) if callable(reason) else reason
+            failed = response.get("status") == WorkflowStatus.FAILED
+            self.activity.finish(entry, response, detail, "failed" if failed else "completed")
+            return response
+        return run
+
+    def _agent_nodes(self):
+        return (
+            ("plan_work", self._trace(
+                self._plan, "plan", "Draft plan",
+                ("requirement", "source_type", "clarifications", "review_comments"),
+                lambda result: "Waiting for answers to the plan's clarification questions."
+                if result["status"] == WorkflowStatus.CLARIFYING
+                else "Plan prepared. Human approval is required before coding.",
+            )),
+            ("plan_jira", self._trace(
+                self._sync_approved_plan, "plan", "Sync approved plan to Jira", ("plan",),
+                lambda result: "Jira keys recorded for the approved plan."
+                if "plan" in result else "The injected planner manages its own Jira integration.",
+            )),
+            ("code", self._trace(
+                self._code, "code", "Prepare change", ("plan", "review_comments"),
+                "Standalone delivery generated a demo change."
+                if isinstance(self.coder, StandaloneDelivery)
+                else "Code agent returned a pull request artifact for validation.",
+            )),
+            ("validate", self._trace(
+                self._validate, "cicd", "Validate change", ("pull_request",),
+                lambda result: "CI validation failed. The workflow stops here."
+                if result["status"] == WorkflowStatus.FAILED
+                else "Standalone delivery simulated a passing build."
+                if isinstance(self.cicd, StandaloneDelivery)
+                else "CI passed. Human approval is required before merging.",
+            )),
+            ("merge", self._trace(
+                self._merge, "code", "Merge change", ("pull_request",),
+                "Merge approval recorded. The merge operation is simulated."
+                if self.merge is None else "The merge adapter completed after human approval.",
+            )),
+            ("deploy", self._trace(
+                self._deploy, "cicd", "Deploy change", ("pull_request",),
+                "Deployment approved. Standalone delivery returned a simulated deployment."
+                if isinstance(self.cicd, StandaloneDelivery)
+                else "The deployment adapter completed after human approval.",
+            )),
+            ("monitor", self._trace(
+                self._monitor, "monitor", "Check deployment", ("deployment",),
+                lambda result: "The workflow has no monitoring adapter. Telemetry was skipped."
+                if self.monitor is None else "The monitoring adapter returned an incident."
+                if result["incident"] else "The monitoring adapter reported no incident.",
+            )),
+        )
+
     def _build_graph(self, saver: SqliteSaver):
         graph = StateGraph(AgentOpsState)
         for name, node in (
-            ("plan_work", self._plan), ("clarify", self._clarify),
-            ("plan_review", self._gate1), ("code", self._code),
-            ("validate", self._validate), ("merge_review", self._gate2),
-            ("merge", self._merge), ("deploy_review", self._gate3),
-            ("deploy", self._deploy), ("monitor", self._monitor),
+            *self._agent_nodes(), ("clarify", self._clarify), ("plan_review", self._gate1),
+            ("merge_review", self._gate2), ("deploy_review", self._gate3),
         ):
             graph.add_node(name, node)
         graph.add_edge(START, "plan_work")
@@ -260,9 +336,10 @@ class Workflow:
         )
         graph.add_edge("clarify", "plan_work")
         graph.add_conditional_edges(
-            "plan_review", lambda s: "code" if s["status"] == WorkflowStatus.CODING
-            else "plan_work", ["code", "plan_work"],
+            "plan_review", lambda s: "plan_jira" if s["status"] == WorkflowStatus.CODING
+            else "plan_work", ["plan_jira", "plan_work"],
         )
+        graph.add_edge("plan_jira", "code")
         graph.add_edge("code", "validate")
         graph.add_conditional_edges(
             "validate", lambda s: END if s["status"] == WorkflowStatus.FAILED
@@ -315,7 +392,17 @@ class Workflow:
             }
 
     def list(self) -> list[dict]:
-        return [self.get(state["thread_id"]) for state in self.store.list_runs()]
+        with self.lock:
+            return [self.get(state["thread_id"]) for state in self.store.list_runs()]
+
+    def clear_database(self) -> None:
+        with self.lock, self.worker.lock:
+            for _ in range(100):
+                if self.worker.flush_once(count=100) == 0:
+                    self.store.clear_workflows()
+                    self.activity.clear()
+                    return
+            raise RuntimeError("The event queue is busy. Wait for it to drain and try again.")
 
     def _sync(self, run_id: str) -> dict:
         result = self.get(run_id)
@@ -342,6 +429,12 @@ class Workflow:
                     raise ValueError("a clarification answer is required")
             elif type(response.get("approved")) is not bool:
                 raise ValueError("an approve or reject decision is required")
+            if (
+                pending.get("gate") == GateType.GATE_1_PLAN.value
+                and response.get("approved")
+                and str(response.get("comments") or "").strip()
+            ):
+                raise ValueError("Submit your changes for rework before approving the plan.")
             self.graph.invoke(Command(resume=response), self._config(run_id))
             return self._sync(run_id)
 

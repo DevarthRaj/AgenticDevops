@@ -41,23 +41,121 @@
   details { margin-bottom: .5rem; }
   pre { white-space: pre-wrap; overflow-wrap: anywhere; }
   #error { color: #a0172b; }
+
+  :root { color-scheme: light; --ink: #112d3e; --muted: #516879; --edge: #c9dee9;
+    --paper: #fff; --nav: #dceff8; --teal: #00645f; }
+  body { background: #eaf5fa; color: var(--ink); font-size: 14px; }
+  h1 { font-size: clamp(1.55rem, 3vw, 2.2rem); margin-bottom: .2rem; letter-spacing: -.035em; }
+  h2 { font-size: 1.15rem; } h3 { font-size: 1rem; }
+  main { max-width: 105rem; margin-left: 11.5rem; padding: 1.75rem clamp(1rem, 3vw, 3rem); }
+  .rail { position: fixed; inset: 0 auto 0 0; width: 11.5rem; background: var(--nav);
+    border-right: 1px solid var(--edge); padding: 1.25rem .75rem; z-index: 2; }
+  .brand { display: flex; gap: .65rem; align-items: center; margin: 0 .35rem 1.5rem; }
+  .brand-mark { background: #94182c; color: white; border-radius: .4rem; width: 2.1rem;
+    height: 2.1rem; display: grid; place-items: center; font-size: .65rem; font-weight: 750; }
+  .brand small { display: block; color: var(--muted); }
+  .rail a { display: block; color: var(--ink); text-decoration: none; padding: .55rem .65rem;
+    border-radius: .35rem; margin: .2rem 0; }
+  .rail a:hover, .rail a:focus-visible { background: white; }
+  .rail a:first-of-type { background: white; font-weight: 700; }
+  .muted { color: var(--muted); }
+  .headline, .panel-heading { display: flex; align-items: start; justify-content: space-between;
+    flex-wrap: wrap; gap: .65rem; }
+  .fleet, .checks { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .7rem; }
+  .fleet { margin: 1rem 0; }
+  form, .card { border-color: var(--edge); border-radius: .5rem; }
+  .fleet .card { margin-bottom: 0; }
+  .workspace { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr);
+    gap: .9rem; align-items: start; }
+  .workspace > section, #observability, #testing { margin-bottom: 1rem; }
+  .workspace #runs { max-height: 36rem; overflow: auto; }
+  #hitl-popups { position: static; width: auto; max-height: 42rem; z-index: auto; padding: 0; }
+  #hitl-popups .toast { border-color: #b6d8e6; background: #f7fbfd; box-shadow: none; }
+  #hitl-popups .toast:last-child, #runs .card:last-child { margin-bottom: 0; }
+  textarea { min-height: 3.5rem; }
+  button { background: var(--teal); border-color: var(--teal); }
+  button.secondary { border-color: var(--edge); }
+  #services { display: grid; grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr));
+    gap: .45rem; margin: 0; }
+  #services > div { padding: .55rem .7rem; background: #edf7fb; border-radius: .3rem; }
+  #services dt { font-weight: 650; } #services dd { margin: 0; color: var(--muted); }
+  .test-card { border: 1px solid var(--edge); border-radius: .35rem; padding: .65rem; }
+  .test-card button { margin-right: .2rem; font-size: .8rem; }
+  .info { display: inline-block; position: relative; }
+  .info summary { cursor: pointer; color: #255467; margin: .35rem 0; }
+  .info span { display: none; font-size: .8rem; color: var(--muted); padding: .25rem 0; }
+  .info[open] span, .info:hover span, .info:focus-within span { display: block; }
+  .inspect-link { display: inline-block; margin: .4rem .5rem .4rem 0; padding: .45rem .7rem;
+    border: 1px solid var(--teal); background: var(--teal); color: white; border-radius: .4rem;
+    text-decoration: none; }
+  .log { border: 1px solid var(--edge); padding: .65rem; border-radius: .35rem; }
+  .log summary { cursor: pointer; font-weight: 650; }
+  .log pre, #test-result pre { background: #edf7fb; padding: .55rem; border-radius: .3rem; }
+  .log .muted { overflow-wrap: anywhere; }
+  @media (max-width: 1100px) {
+    .checks { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  @media (max-width: 760px) {
+    .rail { position: static; width: auto; display: flex; flex-wrap: wrap; align-items: center; }
+    .brand { margin: 0 .5rem; } main { margin: 0; }
+    .fleet { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .workspace { grid-template-columns: 1fr; }
+  }
+  @media (max-width: 400px) { .fleet, .checks { grid-template-columns: 1fr; } }
+
 </style>
 </head>
 <body>
-<main>
-  <h1>AgentOps</h1>
-  <form id="submit">
-    <label for="requirement">Requirement or incident</label>
-    <textarea id="requirement" required></textarea>
-    <select id="kind" aria-label="Work type"><option>feature</option><option>incident</option></select>
-    <button type="submit">Start workflow</button>
-  </form>
-  <p id="activity" role="status"></p>
-  <p id="error" role="alert"></p>
-  <h2>Workflow runs</h2>
-  <div id="runs"></div>
+<nav class="rail" aria-label="Dashboard navigation">
+  <div class="brand"><span class="brand-mark" aria-hidden="true">AO</span>
+    <div><strong>AgentOps</strong><small>DevOps workflows</small></div></div>
+  <a href="#control">Control Tower</a><a href="#approvals">Approval gates</a>
+  <a href="/memory">Shared memory</a><a href="/logs">Agent logs</a><a href="#testing">Testing</a>
+</nav>
+<main id="control">
+  <header class="headline">
+    <div><h1>AgentOps Control Tower</h1><p class="muted">Agent activity, approvals, and test runs</p></div>
+    <span id="connection" class="status" role="status">Connecting</span>
+  </header>
+  <section id="fleet" class="fleet" aria-label="Agent wiring"></section>
+  <details class="card" open>
+    <summary>Service status</summary>
+    <dl id="services"></dl>
+    <a class="inspect-link" href="/memory">Inspect shared memory</a>
+    <button id="clear-sqlite" class="secondary" type="button">Clear SQLite history</button>
+    <p id="sqlite-result" role="status"></p>
+  </details>
+  <div class="workspace" id="approvals">
+    <section class="card">
+      <h2>Workflow runs</h2>
+      <form id="submit">
+        <label for="requirement">Requirement or incident</label>
+        <textarea id="requirement" required></textarea>
+        <select id="kind" aria-label="Work type"><option>feature</option><option>incident</option></select>
+        <button type="submit">Start workflow</button>
+      </form>
+      <p id="activity" role="status"></p>
+      <p id="error" role="alert"></p>
+      <div id="runs"></div>
+    </section>
+    <section class="card">
+      <div class="panel-heading"><h2>Approval gates</h2>
+        <select id="gate-filter" aria-label="Filter approval gates">
+          <option value="">All gates</option><option value="gate_1_plan">Plan</option>
+          <option value="gate_2_merge">Merge</option><option value="gate_3_deploy">Deploy</option>
+          <option value="clarification">Clarifications</option>
+        </select></div>
+      <p id="gate-empty" class="muted">No pending approvals or clarifications.</p>
+      <aside id="hitl-popups" aria-label="Pending human decisions" aria-live="polite"></aside>
+    </section>
+  </div>
+  <section id="testing" class="card">
+    <h2>Testing</h2>
+    <div id="test-controls" class="checks"></div>
+    <p id="test-message" role="status"></p>
+    <div id="test-result"></div>
+  </section>
 </main>
-<aside id="hitl-popups" aria-label="Pending human decisions" aria-live="polite"></aside>
 <script>
   const byId = id => document.getElementById(id);
   const names = {
@@ -91,7 +189,7 @@
 
   async function api(url, body) {
     const response = await fetch(url, body ? {
-      method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)
+      method: "POST", headers: {"Content-Type": "application/json", "X-AgentOps-Dashboard": "1"}, body: JSON.stringify(body)
     } : undefined);
     const value = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(
@@ -105,6 +203,7 @@
   function popup(run, pending, key) {
     const card = add(byId("hitl-popups"), "form", "");
     card.className = "card toast";
+    card.dataset.gate = pending.gate || "clarification";
     add(card, "h3", pending.questions ? "Clarification needed" : names[pending.gate]);
     add(card, "p", run.requirement);
     if (pending.questions) {
@@ -118,6 +217,10 @@
     const label = add(card, "label", pending.questions ? "Answer" : "Review comments");
     const input = add(label, "textarea", "");
     input.rows = 2;
+    if (pending.gate === "gate_1_plan") {
+      input.placeholder = "For rework, describe the updated requirement here.";
+      add(card, "p", "Enter changes to request a revised draft. Approve the revised plan to send it to Jira.");
+    }
     const feedback = add(card, "p", "");
     feedback.className = "review-feedback";
     feedback.setAttribute("role", "status");
@@ -143,7 +246,8 @@
       feedback.textContent = action.detail;
       card.setAttribute("aria-busy", "true");
       buttons.forEach(button => { button.disabled = true; });
-      clicked.textContent = pending.questions ? "Submitting?" : approved ? "Approving?" : "Rejecting?";
+      clicked.textContent = pending.questions ? "Submitting?" : approved ? "Approving?"
+        : pending.gate === "gate_1_plan" ? "Replanning?" : "Rejecting?";
       input.disabled = true;
       try {
         await runAction(run.thread_id, action, "/review", payload);
@@ -159,9 +263,16 @@
     };
     const approve = add(card, "button", pending.questions ? "Submit" : "Approve");
     approve.type = "submit";
-    card.addEventListener("submit", event => submit(event, pending.questions ? null : true));
+    const isPlanReview = pending.gate === "gate_1_plan";
+    if (isPlanReview) {
+      input.addEventListener("input", () => {
+        approve.textContent = input.value.trim() ? "Request rework" : "Approve";
+      });
+    }
+    card.addEventListener("submit", event => submit(event, pending.questions ? null
+      : !(isPlanReview && input.value.trim())));
     if (pending.questions) input.required = true;
-    else {
+    else if (!isPlanReview) {
       const reject = add(card, "button", "Reject");
       reject.type = "button";
       reject.className = "secondary";
@@ -176,7 +287,7 @@
       return {label: "Planning", detail: "Revising the plan with your feedback."};
     }
     if (pending.gate === "gate_1_plan") {
-      return {label: "Processing approval", detail: "Recording plan approval and starting delivery."};
+      return {label: "Processing approval", detail: "Saving the approved plan to Jira and starting delivery."};
     }
     if (pending.gate === "gate_2_merge" && approved) {
       return {label: "Merging", detail: "Recording your approval and processing the merge."};
@@ -249,6 +360,7 @@
       card.remove();
       cards.delete(key);
     }
+    if (typeof renderGates === "function") renderGates();
   }
 
   let refreshing = false;
@@ -300,5 +412,6 @@
   refresh().catch(showError);
   setInterval(() => refresh().catch(showError), 2000);
 </script>
+<script src="/dashboard/console.js"></script>
 </body>
 </html>
