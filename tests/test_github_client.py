@@ -1,0 +1,209 @@
+"""Tests for the thin GitHub adapter (offline dry-run and URL parsing)."""
+
+from __future__ import annotations
+
+import pytest
+
+from integrations.github_client import (
+    DEFAULT_DRY_RUN_REPO,
+    DRY_RUN_PR_NUMBER,
+    GitHubAdapter,
+)
+from shared.config import Settings
+
+
+@pytest.fixture
+def settings() -> Settings:
+    return Settings(_env_file=None)
+
+
+@pytest.fixture
+def adapter(settings: Settings) -> GitHubAdapter:
+    return GitHubAdapter(settings=settings, dry_run=True)
+
+
+# ------------------------------------------------------------------ initialize
+
+
+def test_dry_run_never_builds_client(adapter: GitHubAdapter) -> None:
+    assert adapter.dry_run is True
+    assert adapter.client is None
+
+
+def test_missing_token_falls_back_to_offline_client(settings: Settings) -> None:
+    adapter = GitHubAdapter(settings=settings, dry_run=False)
+
+    assert adapter.client is None
+    assert adapter.get_ci_status("feature/demo") == "passed"
+
+
+# ------------------------------------------------------------ _parse_repo_name
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("https://github.com/acme/agentops", "acme/agentops"),
+        ("https://github.com/acme/agentops.git", "acme/agentops"),
+        ("https://github.com/acme/agentops/", "acme/agentops"),
+        ("https://github.com/acme/agentops.git/", "acme/agentops"),
+        ("https://www.github.com/my-org/my_repo.v2.git", "my-org/my_repo.v2"),
+        ("  https://github.com/acme/agentops.git  ", "acme/agentops"),
+        ("acme/agentops", "acme/agentops"),
+        ("acme/agentops.git", "acme/agentops"),
+        ("acme/agentops/", "acme/agentops"),
+        ("  acme/agentops  ", "acme/agentops"),
+    ],
+)
+def test_parse_repo_name_valid_inputs(
+    adapter: GitHubAdapter, raw: str, expected: str
+) -> None:
+    assert adapter._parse_repo_name(raw) == expected
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "",
+        "   ",
+        "just-a-repo",
+        "acme/",
+        "/agentops",
+        "acme/.git",
+        "acme/agentops/extra",
+        "acme/agent ops",
+        "http://github.com/acme/agentops",
+        "ftp://github.com/acme/agentops",
+        "https://gitlab.com/acme/agentops",
+        "https://github.com/",
+        "https://github.com/only-owner",
+        "https://github.com/acme/agentops/tree/main",
+        "https://github.com/acme/agentops?tab=readme",
+        "https://github.com/acme/agentops#top",
+        "../agentops",
+        "acme/..",
+    ],
+)
+def test_parse_repo_name_rejects_invalid_inputs(adapter: GitHubAdapter, raw: str) -> None:
+    with pytest.raises(ValueError):
+        adapter._parse_repo_name(raw)
+
+
+# ------------------------------------------------------------- read_repo_files
+
+
+def test_read_repo_files_dry_run_returns_snapshot(adapter: GitHubAdapter) -> None:
+    files = adapter.read_repo_files("https://github.com/acme/agentops")
+
+    assert isinstance(files, dict)
+    assert files
+    assert all(isinstance(path, str) and isinstance(body, str) for path, body in files.items())
+    assert files == adapter.read_repo_files("acme/agentops")
+
+
+def test_read_repo_files_respects_max_files(adapter: GitHubAdapter) -> None:
+    assert len(adapter.read_repo_files(max_files=2)) == 2
+    assert adapter.read_repo_files(max_files=0) == {}
+
+
+def test_read_repo_files_rejects_invalid_explicit_url(adapter: GitHubAdapter) -> None:
+    with pytest.raises(ValueError):
+        adapter.read_repo_files("not-a-valid-repo")
+
+
+# --------------------------------------------------------------- create_branch
+
+
+def test_create_branch_dry_run_returns_branch_name(adapter: GitHubAdapter) -> None:
+    assert (
+        adapter.create_branch("  feat/add-healthcheck  ", "https://github.com/acme/agentops")
+        == "feat/add-healthcheck"
+    )
+
+
+def test_create_branch_rejects_blank_name(adapter: GitHubAdapter) -> None:
+    with pytest.raises(ValueError, match="branch_name"):
+        adapter.create_branch("   ")
+
+
+# ---------------------------------------------------------------- commit_files
+
+
+def test_commit_files_dry_run_is_deterministic_sha(adapter: GitHubAdapter) -> None:
+    files = {"app/main.py": "print('hello')\n", "README.md": "# Updated\n"}
+
+    sha_first = adapter.commit_files("feat/demo", files, "Add greeting", "acme/agentops")
+    sha_reordered = adapter.commit_files(
+        "feat/demo",
+        {"README.md": "# Updated\n", "app/main.py": "print('hello')\n"},
+        "Add greeting",
+        "https://github.com/acme/agentops.git",
+    )
+    sha_other_message = adapter.commit_files("feat/demo", files, "Other commit", "acme/agentops")
+
+    assert len(sha_first) == 40
+    assert int(sha_first, 16) >= 0
+    assert sha_first == sha_reordered
+    assert sha_first != sha_other_message
+
+
+def test_commit_files_empty_dict_returns_empty_string(adapter: GitHubAdapter) -> None:
+    assert adapter.commit_files("feat/demo", {}, "No-op") == ""
+
+
+def test_commit_files_rejects_blank_branch(adapter: GitHubAdapter) -> None:
+    with pytest.raises(ValueError, match="branch_name"):
+        adapter.commit_files("  ", {"a.py": "x = 1\n"}, "msg")
+
+
+# ----------------------------------------------------------- open_pull_request
+
+
+def test_open_pull_request_dry_run_uses_parsed_repo(adapter: GitHubAdapter) -> None:
+    url = adapter.open_pull_request(
+        branch_name="feat/demo",
+        title="Add demo feature",
+        body="Implements approved plan.",
+        repo_url="https://github.com/acme/agentops.git",
+    )
+
+    assert url == f"https://github.com/acme/agentops/pull/{DRY_RUN_PR_NUMBER}"
+
+
+def test_open_pull_request_dry_run_defaults_repo(adapter: GitHubAdapter) -> None:
+    url = adapter.open_pull_request("feat/demo", "Title", "Body")
+
+    assert url == f"https://github.com/{DEFAULT_DRY_RUN_REPO}/pull/{DRY_RUN_PR_NUMBER}"
+
+
+def test_open_pull_request_rejects_blank_branch(adapter: GitHubAdapter) -> None:
+    with pytest.raises(ValueError, match="branch_name"):
+        adapter.open_pull_request("", "Title", "Body")
+
+
+# --------------------------------------------------------------- get_ci_status
+
+
+def test_get_ci_status_dry_run_returns_valid_status(adapter: GitHubAdapter) -> None:
+    status = adapter.get_ci_status("feat/demo", "https://github.com/acme/agentops")
+
+    assert status == "passed"
+    assert status in {"passed", "failed", "pending"}
+
+
+def test_get_ci_status_rejects_blank_branch(adapter: GitHubAdapter) -> None:
+    with pytest.raises(ValueError, match="branch_name"):
+        adapter.get_ci_status("   ")
+
+
+# ---------------------------------------------------------- merge_pull_request
+
+
+def test_merge_pull_request_dry_run_returns_true(adapter: GitHubAdapter) -> None:
+    assert adapter.merge_pull_request("feat/demo", "https://github.com/acme/agentops") is True
+    assert adapter.merge_pull_request("feat/demo") is True
+
+
+def test_merge_pull_request_rejects_blank_branch(adapter: GitHubAdapter) -> None:
+    with pytest.raises(ValueError, match="branch_name"):
+        adapter.merge_pull_request("")

@@ -29,9 +29,10 @@ Instructions and living progress tracker for AI coding agents and team members w
 - **Branch:** `<enter-branch-name, e.g. track-b>`
 - **Latest Commit:** `<commit-hash / date> — <commit-message>`
 - **Completed Changes:**
-  - `[PLACEHOLDER — List completed modules, files added/modified in agents/code_agent/, agents/cicd_agent/, integrations/, .github/workflows/, and tests passing]`
+  - Implemented `integrations/github_client.py` (`GitHubAdapter` and `GitHubIntegrationError`) with `_parse_repo_name`, `read_repo_files`, `create_branch`, `commit_files`, `open_pull_request`, `get_ci_status`, `merge_pull_request`, and deterministic offline `dry_run=True` fallback (also active when `github_token` is unset).
+  - Added offline pytest unit tests in `tests/test_github_client.py` covering `_parse_repo_name` (valid and invalid inputs) and all 6 adapter methods in `dry_run=True` mode.
 - **Current Status / Next Step:**
-  - `[PLACEHOLDER — List current task or next isolated milestone]`
+  - `integrations/github_client.py` verified in isolation against `tests/test_github_client.py` and Ruff. Next: add live-mode mocked tests / install `PyGithub` and implement Code & CI/CD agents in `agents/code_agent/` and `agents/cicd_agent/`.
 
 ### Track C — Monitoring, Observability & Evaluation
 - **Member:** `<Member Name & Roll No>`
