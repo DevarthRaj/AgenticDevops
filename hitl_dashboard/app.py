@@ -30,6 +30,7 @@ _REPO_ROOT = _PAGE.parent.parent
 class Submission(BaseModel):
     requirement: str = Field(min_length=1)
     source_type: str = "feature"
+    repo_url: str = ""
 
 
 class TestSelection(BaseModel):
@@ -226,7 +227,9 @@ def create_app(workflow: Workflow | None = None) -> FastAPI:
     @app.post("/api/runs", status_code=201)
     def submit(body: Submission, request: Request) -> dict:
         try:
-            return request.app.state.workflow.start(body.requirement, body.source_type)
+            return request.app.state.workflow.start(
+                body.requirement, body.source_type, repo_url=body.repo_url
+            )
         except LLMError as exc:
             raise HTTPException(
                 status_code=502,

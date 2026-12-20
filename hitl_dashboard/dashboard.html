@@ -12,9 +12,9 @@
   form, .card { background: white; padding: 1rem; border: 1px solid #d3dbe7;
     border-radius: .75rem; margin: 0 0 1rem; }
   label { display: block; font-weight: 600; }
-  textarea, select, button { font: inherit; padding: .45rem .7rem; margin-top: .35rem;
+  textarea, input[type="text"], select, button { font: inherit; padding: .45rem .7rem; margin-top: .35rem;
     border: 1px solid #8b9ab1; border-radius: .4rem; }
-  textarea { width: 100%; resize: vertical; }
+  textarea, input[type="text"] { width: 100%; resize: vertical; }
   button { cursor: pointer; color: white; background: #15479b; margin-right: .4rem; }
   button:not(:disabled):active { transform: translateY(2px); filter: brightness(.85); }
   button:focus-visible { outline: 3px solid #739aff; outline-offset: 2px; }
@@ -131,6 +131,8 @@
       <form id="submit">
         <label for="requirement">Requirement or incident</label>
         <textarea id="requirement" required></textarea>
+        <label for="repo-url">Target repo URL (optional)</label>
+        <input id="repo-url" type="text" placeholder="owner/repo or https://github.com/owner/repo (defaults to GITHUB_REPO)">
         <select id="kind" aria-label="Work type"><option>feature</option><option>incident</option></select>
         <button type="submit">Start workflow</button>
       </form>
@@ -384,7 +386,11 @@
     if (starting) return;
     const form = event.currentTarget;
     const button = form.querySelector('button[type="submit"]');
-    const body = {requirement: byId("requirement").value, source_type: byId("kind").value};
+    const body = {
+      requirement: byId("requirement").value,
+      source_type: byId("kind").value,
+      repo_url: byId("repo-url").value.trim()
+    };
     starting = true;
     revision++;
     form.setAttribute("aria-busy", "true");
