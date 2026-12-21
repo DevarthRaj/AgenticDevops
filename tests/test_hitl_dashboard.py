@@ -57,6 +57,7 @@ def test_retry_planning_after_provider_failure_reuses_clarification(tmp_path):
                 json={"pending_id": run["pending"]["id"], "answer": "Use /readiness"},
             )
             assert failed.status_code == 502
+            assert "OpenRouter returned an empty message" in failed.json()["detail"]
             interrupted = client.get(base).json()
             assert interrupted["pending"] is None
             assert interrupted["can_retry_planning"] is True

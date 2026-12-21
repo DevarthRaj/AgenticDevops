@@ -553,3 +553,73 @@ def test_structured_retries_empty_completion() -> None:
 
     assert client.structured("Plan a readiness check", PlanArtifact).epic_title == "Readiness"
     assert len(fake.calls) == 2
+
+
+def test_chat_retries_transient_openai_errors_with_backoff(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+    import openai
+
+    sleeps: list[float] = []
+    monkeypatch.setattr("shared.llm_client.time.sleep", sleeps.append)
+    request = httpx.Request("POST", "https://openrouter.ai/api/v1/chat/completions")
+    errors = [
+        openai.InternalServerError(
+            "502 Bad Gateway",
+            response=httpx.Response(502, request=request),
+            body=None,
+        ),
+        openai.APIConnectionError(request=request),
+        openai.RateLimitError(
+            "429 Too Many Requests",
+            response=httpx.Response(429, request=request),
+            body=None,
+        ),
+    ]
+    success = SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content="recovered"))],
+        usage=None,
+    )
+    attempts = 0
+
+    def fake_create(**kwargs):
+        nonlocal attempts
+        if attempts < len(errors):
+            err = errors[attempts]
+            attempts += 1
+            raise err
+        attempts += 1
+        return success
+
+    fake = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=fake_create)))
+    client = OpenRouterClient(settings=Settings(_env_file=None), client=fake, max_retries=0)
+
+    assert client.complete("hello") == "recovered"
+    assert attempts == 4
+    assert sleeps == [2.0, 4.0, 8.0]
+
+
+def test_chat_raises_after_exhausting_transient_retries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+    import openai
+
+    sleeps: list[float] = []
+    monkeypatch.setattr("shared.llm_client.time.sleep", sleeps.append)
+    request = httpx.Request("POST", "https://openrouter.ai/api/v1/chat/completions")
+
+    def always_fail(**kwargs):
+        raise openai.RateLimitError(
+            "429 Too Many Requests",
+            response=httpx.Response(429, request=request),
+            body=None,
+        )
+
+    fake = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=always_fail)))
+    client = OpenRouterClient(settings=Settings(_env_file=None), client=fake, max_retries=0)
+
+    with pytest.raises(openai.RateLimitError):
+        client.complete("hello")
+    assert sleeps == [2.0, 4.0, 8.0]

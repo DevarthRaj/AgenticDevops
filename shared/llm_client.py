@@ -14,9 +14,11 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from typing import Any, Literal, TypeVar
 from urllib.parse import urlsplit
 
+import openai
 from openai import OpenAI
 from pydantic import BaseModel
 
@@ -41,7 +43,8 @@ DEFAULT_JSON_SYSTEM_PROMPT = (
     "comments, or markdown code fences."
 )
 
-DEFAULT_MAX_TOKENS = 1024
+DEFAULT_MAX_TOKENS = 8192
+_CHAT_RETRY_BACKOFFS: tuple[float, ...] = (2.0, 4.0, 8.0)
 
 _FENCE_RE = re.compile(r"```[^\n`]*\n(.*?)(?:```|\Z)", re.DOTALL)
 
@@ -81,11 +84,13 @@ def strip_markdown_fences(text: str) -> str:
 
     stripped = text.strip()
     if stripped.startswith("```"):
-        # Unterminated fence: drop the opening marker and its language tag.
+        # Unterminated or single-line fence: drop the opening marker and tag.
         remainder = stripped[3:].lstrip("`").lstrip()
         first_newline = remainder.find("\n")
         if first_newline != -1:
             remainder = remainder[first_newline + 1 :]
+        if remainder.endswith("```"):
+            remainder = remainder[:-3]
         return remainder.strip()
     return stripped
 
@@ -228,8 +233,9 @@ class OpenRouterClient:
                     temperature=temperature,
                 )
             except _EmptyCompletionError as exc:
+                # _chat already retried empty completions with backoff.
                 last_error = exc
-                continue
+                break
             try:
                 return schema.model_validate_json(extract_json_object(content))
             except ValueError as exc:  # includes pydantic.ValidationError
@@ -287,7 +293,7 @@ class OpenRouterClient:
         messages: list[dict[str, str]],
         *,
         model: str,
-        max_tokens: int,
+        max_tokens: int = DEFAULT_MAX_TOKENS,
         temperature: float,
     ) -> str:
         # Kimi K3 fixes temperature at 1.0 and rejects other values.
@@ -300,15 +306,28 @@ class OpenRouterClient:
             # go directly to message.content instead of exhausting max_tokens.
             effort = "minimal" if model.startswith("z-ai/") else "none"
             options["extra_body"] = {"reasoning": {"effort": effort}}
-        response = self.client.chat.completions.create(
-            model=model,
-            messages=messages,
-            max_tokens=max_tokens,
-            timeout=self.timeout,
-            **options,
+        retryable = (
+            LLMError,
+            openai.InternalServerError,
+            openai.APIConnectionError,
+            openai.RateLimitError,
         )
-        self.last_usage = self._usage_dict(getattr(response, "usage", None))
-        return self._content(response)
+        for attempt in range(len(_CHAT_RETRY_BACKOFFS) + 1):
+            try:
+                response = self.client.chat.completions.create(
+                    model=model,
+                    messages=messages,
+                    max_tokens=max_tokens,
+                    timeout=self.timeout,
+                    **options,
+                )
+                self.last_usage = self._usage_dict(getattr(response, "usage", None))
+                return self._content(response)
+            except retryable:
+                if attempt >= len(_CHAT_RETRY_BACKOFFS):
+                    raise
+                time.sleep(_CHAT_RETRY_BACKOFFS[attempt])
+        raise RuntimeError("unreachable retry loop exit")
 
     @staticmethod
     def _content(response: Any) -> str:

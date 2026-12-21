@@ -8,11 +8,15 @@ via Docker CLI when live Docker deployment is explicitly enabled).
 
 from __future__ import annotations
 
+import base64
+import json
 import os
 import re
 import shutil
 import subprocess
+import tempfile
 import time
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -23,8 +27,22 @@ from shared.schemas import AgentOpsState, DeploymentArtifact, PullRequestArtifac
 __all__ = ["CicdAgent", "cicd_node", "deploy_node", "merge_node"]
 
 DEFAULT_APP_PORT = 8000
+DEFAULT_DOCKER_PORT = 8080
 _DOCKER_TAG_RE = re.compile(r"[^a-z0-9._-]+")
 _DOCKER_REPO_RE = re.compile(r"[^a-z0-9._/-]+")
+_EXPOSE_RE = re.compile(r"^\s*EXPOSE\s+(\d+)", re.IGNORECASE | re.MULTILINE)
+_PY_SERVER_RE = re.compile(
+    r"\b(fastapi|flask|django|uvicorn|gunicorn|streamlit|starlette|aiohttp|tornado|bottle)\b",
+    re.IGNORECASE,
+)
+_GO_SERVER_RE = re.compile(
+    r"\b(net/http|ListenAndServe|gin-gonic|labstack/echo|gofiber|go-chi)\b",
+    re.IGNORECASE,
+)
+_JAVA_SERVER_RE = re.compile(
+    r"\b(spring-boot-starter-web|quarkus|micronaut|jetty|tomcat|javalin|vertx)\b",
+    re.IGNORECASE,
+)
 _TERMINAL_CI_STATUSES = frozenset({"passed", "failed"})
 
 
@@ -68,6 +86,186 @@ def _docker_deploy_enabled(state: dict[str, Any], settings: Settings) -> bool:
         return True
     env_flag = os.environ.get("DOCKER_DEPLOY_ENABLED", "").strip().lower()
     return env_flag in {"1", "true", "yes"}
+
+
+def _parse_exposed_port(dockerfile_text: str) -> int | None:
+    """Return the first valid port from an ``EXPOSE`` line, or ``None``."""
+    match = _EXPOSE_RE.search(dockerfile_text)
+    if not match:
+        return None
+    port = int(match.group(1))
+    return port if 1 <= port <= 65535 else None
+
+
+def _read_text_safe(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return ""
+
+
+def _python_server_cmd(context_path: Path) -> str:
+    if (context_path / "app" / "main.py").is_file():
+        return '["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]'
+    if (context_path / "main.py").is_file():
+        main_src = _read_text_safe(context_path / "main.py")
+        if "fastapi" in main_src.lower() or "starlette" in main_src.lower():
+            return '["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]'
+        return '["python", "main.py"]'
+    if (context_path / "manage.py").is_file():
+        return '["python", "manage.py", "runserver", "0.0.0.0:8000"]'
+    if (context_path / "app.py").is_file():
+        return '["python", "app.py"]'
+    return '["python", "-m", "http.server", "8000"]'
+
+
+def _detect_and_generate_dockerfile(context_path: Path) -> tuple[str, bool]:
+    """Detect project stack from marker files and return ``(dockerfile, is_server)``."""
+    pkg_json = context_path / "package.json"
+    if pkg_json.is_file():
+        raw_pkg = _read_text_safe(pkg_json)
+        try:
+            pkg = json.loads(raw_pkg) if raw_pkg else {}
+        except ValueError:
+            pkg = {}
+        scripts = pkg.get("scripts") if isinstance(pkg.get("scripts"), dict) else {}
+        deps = {
+            **(pkg.get("dependencies") if isinstance(pkg.get("dependencies"), dict) else {}),
+            **(
+                pkg.get("devDependencies")
+                if isinstance(pkg.get("devDependencies"), dict)
+                else {}
+            ),
+        }
+        has_start = bool(scripts.get("start"))
+        has_spa_build = bool(scripts.get("build")) and any(
+            name in deps for name in ("react", "vite", "vue", "@angular/core")
+        )
+        if has_spa_build and not has_start:
+            return (
+                "FROM node:20-alpine AS build\n"
+                "WORKDIR /app\n"
+                "COPY package*.json ./\n"
+                "RUN if [ -f package-lock.json ]; then npm ci; else npm install; fi\n"
+                "COPY . .\n"
+                "RUN npm run build\n"
+                "FROM nginx:alpine\n"
+                "COPY --from=build /app/dist /usr/share/nginx/html\n"
+                "EXPOSE 80\n",
+                True,
+            )
+        if has_start:
+            return (
+                "FROM node:20-alpine\n"
+                "WORKDIR /app\n"
+                "COPY package*.json ./\n"
+                "RUN if [ -f package-lock.json ]; then npm ci; else npm install; fi\n"
+                "COPY . .\n"
+                "EXPOSE 3000\n"
+                'CMD ["npm", "start"]\n',
+                True,
+            )
+        return (
+            "FROM node:20-alpine\n"
+            "WORKDIR /app\n"
+            "COPY package*.json ./\n"
+            "RUN if [ -f package-lock.json ]; then npm ci; else npm install; fi\n"
+            "COPY . .\n"
+            'CMD ["node", "--version"]\n',
+            False,
+        )
+
+    if (context_path / "index.html").is_file():
+        return (
+            "FROM nginx:alpine\n"
+            "COPY . /usr/share/nginx/html\n"
+            "EXPOSE 80\n",
+            True,
+        )
+
+    req_txt = context_path / "requirements.txt"
+    pyproject = context_path / "pyproject.toml"
+    if req_txt.is_file() or pyproject.is_file():
+        evidence = _read_text_safe(req_txt) + "\n" + _read_text_safe(pyproject)
+        for py_file in sorted(context_path.glob("*.py"))[:10]:
+            evidence += "\n" + _read_text_safe(py_file)
+        install_step = (
+            "COPY requirements.txt .\nRUN pip install --no-cache-dir -r requirements.txt\n"
+            if req_txt.is_file()
+            else "COPY pyproject.toml .\nRUN pip install --no-cache-dir .\n"
+        )
+        if _PY_SERVER_RE.search(evidence):
+            cmd = _python_server_cmd(context_path)
+            return (
+                "FROM python:3.12-slim\n"
+                "WORKDIR /app\n"
+                f"{install_step}"
+                "COPY . .\n"
+                "EXPOSE 8000\n"
+                f"CMD {cmd}\n",
+                True,
+            )
+        return (
+            "FROM python:3.12-slim\n"
+            "WORKDIR /app\n"
+            f"{install_step}"
+            "COPY . .\n"
+            'CMD ["python", "--version"]\n',
+            False,
+        )
+
+    go_mod = context_path / "go.mod"
+    if go_mod.is_file():
+        evidence = _read_text_safe(go_mod)
+        for go_file in sorted(context_path.rglob("*.go"))[:10]:
+            evidence += "\n" + _read_text_safe(go_file)
+        is_server = bool(_GO_SERVER_RE.search(evidence))
+        expose_line = "EXPOSE 8080\n" if is_server else ""
+        return (
+            "FROM golang:1.24-alpine AS build\n"
+            "WORKDIR /app\n"
+            "COPY go.* ./\n"
+            "RUN go mod download\n"
+            "COPY . .\n"
+            "RUN go build -o /app/server ./...\n"
+            "FROM alpine:3.20\n"
+            "WORKDIR /app\n"
+            "COPY --from=build /app/server /app/server\n"
+            f"{expose_line}"
+            'CMD ["/app/server"]\n',
+            is_server,
+        )
+
+    pom_xml = context_path / "pom.xml"
+    if pom_xml.is_file():
+        is_server = bool(_JAVA_SERVER_RE.search(_read_text_safe(pom_xml)))
+        expose_line = "EXPOSE 8080\n" if is_server else ""
+        return (
+            "FROM maven:3.9-eclipse-temurin-21 AS build\n"
+            "WORKDIR /app\n"
+            "COPY pom.xml .\n"
+            "COPY src ./src\n"
+            "RUN mvn -B -DskipTests package\n"
+            "FROM eclipse-temurin:21-jre-alpine\n"
+            "WORKDIR /app\n"
+            "COPY --from=build /app/target/*.jar app.jar\n"
+            f"{expose_line}"
+            'CMD ["java", "-jar", "app.jar"]\n',
+            is_server,
+        )
+
+    if any(context_path.glob("*.py")):
+        return (
+            "FROM python:3.12-slim\n"
+            "WORKDIR /app\n"
+            "COPY . .\n"
+            'CMD ["python", "--version"]\n',
+            False,
+        )
+
+    raise RuntimeError(
+        f"Dockerfile not found and project stack could not be auto-detected in {context_path}."
+    )
 
 
 class CicdAgent:
@@ -167,11 +365,20 @@ class CicdAgent:
             63,
         )
         build_context = str(state.get("repo_path") or state.get("build_context") or ".").strip()
-        self._deploy_with_docker(image_tag, container_name, build_context, port)
+        resolved_repo_url = repo_url or str(getattr(self.settings, "github_repo", "") or "").strip()
+        github_token = str(getattr(self.settings, "github_token", "") or "").strip()
+        container_status, deployed_url = self._deploy_with_docker(
+            image_tag,
+            container_name,
+            build_context,
+            port,
+            repo_url=resolved_repo_url,
+            github_token=github_token,
+        )
         return DeploymentArtifact(
             image_tag=image_tag,
-            container_status="running",
-            endpoint_url=endpoint_url,
+            container_status=container_status,
+            endpoint_url=deployed_url,
         )
 
     def deploy(self, state: dict[str, Any]) -> DeploymentArtifact:
@@ -201,50 +408,102 @@ class CicdAgent:
         return _docker_slug(parsed, _DOCKER_REPO_RE, "agentops/sample-app", 120)
 
     @staticmethod
+    def _clone_repo(repo_url: str, dest: Path, github_token: str = "") -> None:
+        git_bin = shutil.which("git")
+        if git_bin is None:
+            raise RuntimeError("git CLI is not installed or not available on PATH.")
+        repo_name = GitHubAdapter(dry_run=True)._parse_repo_name(repo_url)
+        clone_url = f"https://github.com/{repo_name}.git"
+        cmd = [git_bin]
+        if github_token:
+            encoded = base64.b64encode(f"x-access-token:{github_token}".encode()).decode("ascii")
+            cmd.extend(["-c", f"http.extraheader=AUTHORIZATION: basic {encoded}"])
+        cmd.extend(["clone", "--depth", "1", "--branch", "main", clone_url, str(dest)])
+        try:
+            subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=120)
+        except subprocess.CalledProcessError as exc:
+            detail = (exc.stderr or exc.stdout or str(exc)).strip()
+            if github_token:
+                detail = detail.replace(github_token, "***")
+            raise RuntimeError(f"Failed to clone {clone_url}: {detail}") from exc
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            raise RuntimeError(f"Failed to clone {clone_url}: {exc}") from exc
+
     def _deploy_with_docker(
+        self,
         image_tag: str,
         container_name: str,
         build_context: str,
-        port: int,
-    ) -> None:
+        port: int | None = None,
+        *,
+        repo_url: str = "",
+        github_token: str = "",
+    ) -> tuple[str, str]:
         docker_bin = shutil.which("docker")
         if docker_bin is None:
             raise RuntimeError("Docker CLI is not installed or not available on PATH.")
 
-        context_path = Path(build_context)
-        dockerfile = context_path / "Dockerfile"
-        if not dockerfile.is_file():
-            raise RuntimeError(f"Dockerfile not found in build context {build_context!r}.")
+        temp_ctx = (
+            tempfile.TemporaryDirectory(prefix="agentops-deploy-")
+            if build_context == "."
+            else nullcontext(build_context)
+        )
+        with temp_ctx as resolved_dir:
+            context_path = Path(resolved_dir)
+            if build_context == ".":
+                self._clone_repo(repo_url, context_path, github_token=github_token)
 
-        try:
-            subprocess.run(
-                [docker_bin, "build", "-t", image_tag, str(context_path)],
-                check=True,
-                capture_output=True,
-                text=True,
-                timeout=300,
-            )
-            subprocess.run(
-                [
-                    docker_bin,
-                    "run",
-                    "-d",
-                    "--name",
-                    container_name,
-                    "-p",
-                    f"{port}:{port}",
-                    image_tag,
-                ],
-                check=True,
-                capture_output=True,
-                text=True,
-                timeout=60,
-            )
-        except subprocess.CalledProcessError as exc:
-            detail = (exc.stderr or exc.stdout or str(exc)).strip()
-            raise RuntimeError(f"Docker deployment failed: {detail}") from exc
-        except (subprocess.TimeoutExpired, OSError) as exc:
-            raise RuntimeError(f"Docker deployment failed: {exc}") from exc
+            dockerfile = context_path / "Dockerfile"
+            if dockerfile.is_file():
+                dockerfile_text = _read_text_safe(dockerfile)
+                is_server = True
+            else:
+                dockerfile_text, is_server = _detect_and_generate_dockerfile(context_path)
+                dockerfile.write_text(dockerfile_text, encoding="utf-8")
+
+            exposed_port = _parse_exposed_port(dockerfile_text) or DEFAULT_DOCKER_PORT
+
+            try:
+                subprocess.run(
+                    [docker_bin, "build", "-t", image_tag, str(context_path)],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=300,
+                )
+                if not is_server:
+                    return "verified", ""
+
+                subprocess.run(
+                    [docker_bin, "rm", "-f", container_name],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                subprocess.run(
+                    [
+                        docker_bin,
+                        "run",
+                        "-d",
+                        "--name",
+                        container_name,
+                        "-p",
+                        f"{exposed_port}:{exposed_port}",
+                        image_tag,
+                    ],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                )
+            except subprocess.CalledProcessError as exc:
+                detail = (exc.stderr or exc.stdout or str(exc)).strip()
+                raise RuntimeError(f"Docker deployment failed: {detail}") from exc
+            except (subprocess.TimeoutExpired, OSError) as exc:
+                raise RuntimeError(f"Docker deployment failed: {exc}") from exc
+
+            return "running", f"http://localhost:{exposed_port}"
 
 
 # ------------------------------------------------------------- LangGraph nodes

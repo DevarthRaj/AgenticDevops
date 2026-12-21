@@ -307,10 +307,158 @@ def test_deploy_live_with_docker_enabled_runs_build_and_run(
     )
 
     assert deployment.container_status == "running"
-    assert deployment.endpoint_url == "http://localhost:8000"
-    assert run_mock.call_count == 2
+    assert deployment.endpoint_url == "http://localhost:8080"
+    assert run_mock.call_count == 3
     assert run_mock.call_args_list[0].args[0][:3] == ["/usr/bin/docker", "build", "-t"]
-    assert run_mock.call_args_list[1].args[0][:3] == ["/usr/bin/docker", "run", "-d"]
+    assert run_mock.call_args_list[1].args[0][:3] == ["/usr/bin/docker", "rm", "-f"]
+    assert run_mock.call_args_list[2].args[0][:3] == ["/usr/bin/docker", "run", "-d"]
+    assert "8080:8080" in run_mock.call_args_list[2].args[0]
+
+
+def test_deploy_parses_expose_port_from_existing_dockerfile(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    (tmp_path / "Dockerfile").write_text(
+        "FROM node:20-alpine\nEXPOSE 3000\nCMD [\"npm\", \"start\"]\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("agents.cicd_agent.pipeline.shutil.which", lambda name: "/usr/bin/docker")
+    run_mock = Mock(return_value=SimpleNamespace(returncode=0, stdout="", stderr=""))
+    monkeypatch.setattr("agents.cicd_agent.pipeline.subprocess.run", run_mock)
+
+    github = StubGitHub(merge_result=True)
+    agent = CicdAgent(github=github, dry_run=False)
+    deployment = agent.deploy_release(
+        {
+            "repo_url": "acme/node-app",
+            "pr_artifact": _sample_pr(ci_status="passed"),
+            "docker_deploy": True,
+            "repo_path": str(tmp_path),
+        }
+    )
+
+    assert deployment.container_status == "running"
+    assert deployment.endpoint_url == "http://localhost:3000"
+    assert "3000:3000" in run_mock.call_args_list[2].args[0]
+
+
+@pytest.mark.parametrize(
+    ("files", "expected_base", "expected_status", "expected_url"),
+    [
+        (
+            {"package.json": '{"scripts": {"start": "node server.js"}}'},
+            "FROM node:20-alpine",
+            "running",
+            "http://localhost:3000",
+        ),
+        (
+            {"index.html": "<h1>Hello</h1>"},
+            "FROM nginx:alpine",
+            "running",
+            "http://localhost:80",
+        ),
+        (
+            {"requirements.txt": "fastapi\nuvicorn\n", "main.py": "from fastapi import FastAPI\n"},
+            "FROM python:3.12-slim",
+            "running",
+            "http://localhost:8000",
+        ),
+        (
+            {"requirements.txt": "click\n", "cli.py": "print('hi')\n"},
+            "FROM python:3.12-slim",
+            "verified",
+            "",
+        ),
+        (
+            {"go.mod": "module example.com/app\n", "main.go": 'import "net/http"\n'},
+            "FROM golang:1.24-alpine",
+            "running",
+            "http://localhost:8080",
+        ),
+        (
+            {"pom.xml": "<dependency>spring-boot-starter-web</dependency>"},
+            "FROM maven:3.9-eclipse-temurin-21",
+            "running",
+            "http://localhost:8080",
+        ),
+    ],
+)
+def test_deploy_auto_generates_dockerfile_per_stack(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    files: dict[str, str],
+    expected_base: str,
+    expected_status: str,
+    expected_url: str,
+) -> None:
+    for rel_path, content in files.items():
+        file_path = tmp_path / rel_path
+        file_path.parent.mkdir(parents=True, exist_ok=True)
+        file_path.write_text(content, encoding="utf-8")
+
+    monkeypatch.setattr("agents.cicd_agent.pipeline.shutil.which", lambda name: "/usr/bin/docker")
+    run_mock = Mock(return_value=SimpleNamespace(returncode=0, stdout="", stderr=""))
+    monkeypatch.setattr("agents.cicd_agent.pipeline.subprocess.run", run_mock)
+
+    agent = CicdAgent(github=StubGitHub(), dry_run=False)
+    deployment = agent.deploy_release(
+        {
+            "repo_url": "acme/multi",
+            "pr_artifact": _sample_pr(ci_status="passed"),
+            "docker_deploy": True,
+            "repo_path": str(tmp_path),
+        }
+    )
+
+    generated = (tmp_path / "Dockerfile").read_text(encoding="utf-8")
+    assert expected_base in generated
+    assert deployment.container_status == expected_status
+    assert deployment.endpoint_url == expected_url
+    if expected_status == "verified":
+        assert run_mock.call_count == 1
+        assert run_mock.call_args_list[0].args[0][:3] == ["/usr/bin/docker", "build", "-t"]
+    else:
+        assert run_mock.call_count == 3
+        assert run_mock.call_args_list[1].args[0][:3] == ["/usr/bin/docker", "rm", "-f"]
+
+
+def test_deploy_clones_main_when_build_context_is_dot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    commands: list[list[str]] = []
+
+    def fake_which(name: str) -> str:
+        return f"/usr/bin/{name}"
+
+    def fake_run(cmd: list[str], **kwargs):
+        commands.append(cmd)
+        if "clone" in cmd:
+            dest = Path(cmd[-1])
+            (dest / "index.html").write_text("<h1>Hi</h1>", encoding="utf-8")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("agents.cicd_agent.pipeline.shutil.which", fake_which)
+    monkeypatch.setattr("agents.cicd_agent.pipeline.subprocess.run", fake_run)
+
+    agent = CicdAgent(
+        github=StubGitHub(),
+        settings=Settings(_env_file=None, docker_deploy_enabled=True),
+        dry_run=False,
+    )
+    deployment = agent.deploy_release(
+        {
+            "repo_url": "https://github.com/acme/static-site",
+            "pr_artifact": _sample_pr(ci_status="passed"),
+        }
+    )
+
+    assert deployment.container_status == "running"
+    assert deployment.endpoint_url == "http://localhost:80"
+    assert "clone" in commands[0]
+    assert "--branch" in commands[0] and "main" in commands[0]
+    assert commands[1][:3] == ["/usr/bin/docker", "build", "-t"]
+    assert commands[2][:3] == ["/usr/bin/docker", "rm", "-f"]
+    assert commands[3][:3] == ["/usr/bin/docker", "run", "-d"]
 
 
 def test_merge_and_deploy_release_are_independent() -> None:

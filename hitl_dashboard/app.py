@@ -255,7 +255,7 @@ def create_app(workflow: Workflow | None = None) -> FastAPI:
         except LLMError as exc:
             raise HTTPException(
                 status_code=502,
-                detail="OpenRouter did not return a usable plan. Try again or change the model.",
+                detail=f"OpenRouter error: {exc}",
             ) from exc
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -276,7 +276,7 @@ def create_app(workflow: Workflow | None = None) -> FastAPI:
         except LLMError as exc:
             raise HTTPException(
                 status_code=502,
-                detail="OpenRouter still did not return a usable plan.",
+                detail=f"OpenRouter error: {exc}",
             ) from exc
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -292,7 +292,7 @@ def create_app(workflow: Workflow | None = None) -> FastAPI:
         except LLMError as exc:
             raise HTTPException(
                 status_code=502,
-                detail="OpenRouter did not return a usable plan. Try again or change the model.",
+                detail=f"OpenRouter error: {exc}",
             ) from exc
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
