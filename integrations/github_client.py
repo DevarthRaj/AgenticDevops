@@ -28,6 +28,7 @@ from collections import deque
 from collections.abc import Callable
 from typing import Any, TypeVar
 from urllib.parse import urlparse
+from uuid import uuid4
 
 from shared.config import Settings, get_settings
 
@@ -231,13 +232,25 @@ class GitHubAdapter:
         base_ref = self._request(
             "get base branch", repo.get_git_ref, f"heads/{base_branch}"
         )
-        self._request(
-            "create branch",
-            repo.create_git_ref,
-            ref=f"refs/heads/{target}",
-            sha=base_ref.object.sha,
-        )
-        return target
+        try:
+            repo.create_git_ref(ref=f"refs/heads/{target}", sha=base_ref.object.sha)
+            return target
+        except GithubException as exc:
+            if (
+                getattr(exc, "status", None) != 422
+                or "already exists" not in str(exc).lower()
+            ):
+                raise GitHubIntegrationError(f"GitHub create branch failed: {exc}") from exc
+            unique_target = f"{target}-{uuid4().hex[:6]}"
+            self._request(
+                "create branch",
+                repo.create_git_ref,
+                ref=f"refs/heads/{unique_target}",
+                sha=base_ref.object.sha,
+            )
+            return unique_target
+        except Exception as exc:
+            raise GitHubIntegrationError(f"GitHub create branch failed: {exc}") from exc
 
     def commit_files(
         self,

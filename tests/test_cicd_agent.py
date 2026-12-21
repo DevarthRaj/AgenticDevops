@@ -273,7 +273,11 @@ def test_deploy_node_returns_deployment_key(monkeypatch: pytest.MonkeyPatch) -> 
 
 def test_deploy_live_without_docker_flag_skips_container_launch() -> None:
     github = StubGitHub(merge_result=True)
-    agent = CicdAgent(github=github, dry_run=False)
+    agent = CicdAgent(
+        github=github,
+        settings=Settings(_env_file=None, docker_deploy_enabled=False),
+        dry_run=False,
+    )
 
     deployment = agent.deploy(
         {"repo_url": "acme/demo", "pr_artifact": _sample_pr(ci_status="passed")}

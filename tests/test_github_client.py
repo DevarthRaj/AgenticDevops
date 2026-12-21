@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+import re
+from types import SimpleNamespace
+from unittest.mock import Mock
+
 import pytest
 
 from integrations.github_client import (
     DEFAULT_DRY_RUN_REPO,
     DRY_RUN_PR_NUMBER,
     GitHubAdapter,
+    GithubException,
+    GitHubIntegrationError,
 )
 from shared.config import Settings
 
@@ -157,6 +163,46 @@ def test_create_branch_dry_run_returns_branch_name(adapter: GitHubAdapter) -> No
 def test_create_branch_rejects_blank_name(adapter: GitHubAdapter) -> None:
     with pytest.raises(ValueError, match="branch_name"):
         adapter.create_branch("   ")
+
+
+def test_create_branch_retries_with_unique_suffix_on_422_already_exists(
+    settings: Settings,
+) -> None:
+    repo = Mock()
+    repo.get_git_ref.return_value = SimpleNamespace(object=SimpleNamespace(sha="deadbeef"))
+    existing_err = GithubException(422, {"message": "Reference already exists"})
+    repo.create_git_ref.side_effect = [existing_err, None]
+
+    adapter = GitHubAdapter(settings=settings, dry_run=False)
+    adapter.client = Mock()
+    adapter.client.get_repo.return_value = repo
+
+    created = adapter.create_branch("feat/demo", "https://github.com/acme/agentops")
+
+    assert re.fullmatch(r"feat/demo-[0-9a-f]{6}", created)
+    assert repo.create_git_ref.call_count == 2
+    assert repo.create_git_ref.call_args_list[0].kwargs == {
+        "ref": "refs/heads/feat/demo",
+        "sha": "deadbeef",
+    }
+    assert repo.create_git_ref.call_args_list[1].kwargs == {
+        "ref": f"refs/heads/{created}",
+        "sha": "deadbeef",
+    }
+
+
+def test_create_branch_wraps_other_github_errors_without_retry(settings: Settings) -> None:
+    repo = Mock()
+    repo.get_git_ref.return_value = SimpleNamespace(object=SimpleNamespace(sha="deadbeef"))
+    repo.create_git_ref.side_effect = GithubException(403, {"message": "Forbidden"})
+
+    adapter = GitHubAdapter(settings=settings, dry_run=False)
+    adapter.client = Mock()
+    adapter.client.get_repo.return_value = repo
+
+    with pytest.raises(GitHubIntegrationError, match="create branch"):
+        adapter.create_branch("feat/demo", "https://github.com/acme/agentops")
+    assert repo.create_git_ref.call_count == 1
 
 
 # ---------------------------------------------------------------- commit_files
