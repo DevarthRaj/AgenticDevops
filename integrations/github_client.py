@@ -13,15 +13,16 @@ Behaviours worth knowing:
 * **Failures are always :class:`GitHubIntegrationError`.** SDK and transport
   exceptions are wrapped so callers handle one integration error type rather
   than vendor-specific exception hierarchies.
-* **Optional ``Settings`` fields.** Until Track A adds ``github_token`` and
-  ``github_repo`` to ``shared/config.py``, they are read via ``getattr`` so
-  this adapter works cleanly with the current ``Settings`` model as well as
-  future updates.
+* **``Settings`` & environment fallback.** ``github_token`` and ``github_repo``
+  are loaded from ``Settings`` (``.env`` via ``pydantic-settings``), and
+  ``__init__`` falls back to ``os.environ.get("GITHUB_TOKEN", "")`` when
+  ``settings.github_token`` is empty.
 """
 
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 from collections import deque
 from collections.abc import Callable
@@ -84,6 +85,8 @@ class GitHubAdapter:
         self.dry_run = dry_run
 
         token = str(getattr(self.settings, "github_token", "") or "").strip()
+        if not token:
+            token = os.environ.get("GITHUB_TOKEN", "").strip()
         if not self.dry_run and token:
             if Github is None:
                 raise GitHubIntegrationError(

@@ -30,11 +30,44 @@ def test_dry_run_never_builds_client(adapter: GitHubAdapter) -> None:
     assert adapter.client is None
 
 
-def test_missing_token_falls_back_to_offline_client(settings: Settings) -> None:
+def test_missing_token_falls_back_to_offline_client(
+    monkeypatch: pytest.MonkeyPatch, settings: Settings
+) -> None:
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
     adapter = GitHubAdapter(settings=settings, dry_run=False)
 
     assert adapter.client is None
     assert adapter.get_ci_status("feature/demo") == "passed"
+
+
+def test_env_github_token_fallback_initializes_client(
+    monkeypatch: pytest.MonkeyPatch, settings: Settings
+) -> None:
+    calls: list[str] = []
+
+    class FakeGithub:
+        def __init__(self, token: str) -> None:
+            calls.append(token)
+
+    monkeypatch.setattr("integrations.github_client.Github", FakeGithub)
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp-env-fallback")
+
+    adapter = GitHubAdapter(settings=settings, dry_run=False)
+
+    assert isinstance(adapter.client, FakeGithub)
+    assert calls == ["ghp-env-fallback"]
+
+
+def test_settings_loads_github_and_docker_fields(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp-from-settings")
+    monkeypatch.setenv("GITHUB_REPO", "acme/target")
+    monkeypatch.setenv("DOCKER_DEPLOY_ENABLED", "true")
+
+    cfg = Settings(_env_file=None)
+
+    assert cfg.github_token == "ghp-from-settings"
+    assert cfg.github_repo == "acme/target"
+    assert cfg.docker_deploy_enabled is True
 
 
 # ------------------------------------------------------------ _parse_repo_name

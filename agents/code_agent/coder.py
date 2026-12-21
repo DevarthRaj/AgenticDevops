@@ -818,6 +818,10 @@ class CodeAgent:
             self._llm = OpenRouterClient(settings=self.settings)
         return self._llm
 
+    @llm.setter
+    def llm(self, client: OpenRouterClient | None) -> None:
+        self._llm = client
+
     def run(self, state: dict[str, Any]) -> PullRequestArtifact:
         """Turn the approved plan in ``state`` into a branch and pull request."""
         repo_url = str(state.get("repo_url", "") or "").strip()
@@ -934,7 +938,12 @@ class CodeAgent:
             "complete updated contents, and ci_workflow_yaml containing a complete, "
             "valid GitHub Actions workflow YAML for `.github/workflows/ci.yml` tailored "
             "to whatever language(s) and toolchain(s) you wrote (including multi-language "
-            "repos). Only modify or add files needed for the plan. Do not include secrets "
+            "repos). "
+            "If you generate or update a GitHub Actions workflow (.github/workflows/*.yml), "
+            "always use current LTS runtimes compatible with Ubuntu 26.04 (ubuntu-latest): "
+            "Python ['3.11', '3.12'] (never 3.9 or older), Node.js ['20', '22'] (never 16 or 18), "
+            "Java '21' or '17' (never 8), Go '1.24', and set strategy.fail-fast: false.\n"
+            "Only modify or add files needed for the plan. Do not include secrets "
             "or credentials.\n\n"
             f"## Approved Plan\n{plan_text}\n\n"
             f"## Existing Repository Files\n{context}"
@@ -943,7 +952,7 @@ class CodeAgent:
             prompt,
             GeneratedCodePlan,
             task="plan",
-            max_tokens=4096,
+            max_tokens=8192,
         )
 
 

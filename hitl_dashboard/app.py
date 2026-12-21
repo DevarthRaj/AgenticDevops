@@ -31,6 +31,7 @@ class Submission(BaseModel):
     requirement: str = Field(min_length=1)
     source_type: str = "feature"
     repo_url: str = ""
+    dry_run: bool | None = None
 
 
 class TestSelection(BaseModel):
@@ -52,6 +53,8 @@ def service_status(service: Workflow | None = None) -> dict:
     openrouter_ready = settings.openrouter_api_key.strip() not in {
         "", DEFAULT_OPENROUTER_API_KEY,
     }
+    github_mode = "live" if settings.github_token.strip() else "dry-run"
+    docker_mode = "live" if settings.docker_deploy_enabled else "simulated"
     return {
         "OPENROUTER_API_KEY": "configured" if openrouter_ready else "missing or placeholder",
         "JIRA_API_TOKEN": "configured" if settings.jira_configured else "Jira settings incomplete",
@@ -59,7 +62,11 @@ def service_status(service: Workflow | None = None) -> dict:
         "Jira": "live" if jira is not None and not jira.dry_run else "dry-run",
         "Memory": type(service.memory.backend).__name__ if service else "InMemoryBackend",
         "SQLite": "local",
-        "GitHub and deployment": "simulated",
+        "GitHub": github_mode,
+        "Deployment": docker_mode,
+        "GitHub and deployment": (
+            f"GitHub: {github_mode}, Deployment: {docker_mode}"
+        ),
     }
 
 
@@ -89,12 +96,18 @@ def _build_workflow() -> Workflow:
         raise RuntimeError("Live planning requires OpenRouter and Jira settings in .env")
 
     workflow = Workflow(settings=settings)
+    llm_client = OpenRouterClient(settings=settings)
     workflow.planner = PlanAgent(
         settings=settings,
-        llm=OpenRouterClient(settings=settings),
+        llm=llm_client,
         jira=JiraAdapter(settings=settings, epic_link_field="parent"),
         memory=workflow.memory,
     )
+    coder_cls_attr = getattr(type(workflow.coder), "llm", None)
+    if (isinstance(coder_cls_attr, property) and coder_cls_attr.fset is not None) or (
+        coder_cls_attr is None and "llm" in getattr(workflow.coder, "__dict__", {})
+    ):
+        workflow.coder.llm = llm_client
     return workflow
 
 
@@ -226,9 +239,18 @@ def create_app(workflow: Workflow | None = None) -> FastAPI:
 
     @app.post("/api/runs", status_code=201)
     def submit(body: Submission, request: Request) -> dict:
+        service = request.app.state.workflow
+        has_github_token = bool(service.settings.github_token.strip())
+        if body.dry_run is not None:
+            dry_run = body.dry_run
+        else:
+            dry_run = service.settings.is_standalone and not has_github_token
         try:
-            return request.app.state.workflow.start(
-                body.requirement, body.source_type, repo_url=body.repo_url
+            return service.start(
+                body.requirement,
+                body.source_type,
+                repo_url=body.repo_url,
+                dry_run=dry_run,
             )
         except LLMError as exc:
             raise HTTPException(

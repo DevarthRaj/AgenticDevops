@@ -13,7 +13,7 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 
-from agents.cicd_agent import CicdAgent, cicd_node, deploy_node
+from agents.cicd_agent import CicdAgent, cicd_node, deploy_node, merge_node
 from agents.code_agent import CodeAgent, code_node
 from agents.plan_agent import PlanAgent
 from shared.config import Settings, get_settings
@@ -34,6 +34,13 @@ from shared.schemas import (
 from .activity import AgentActivity
 from .persistence import SQLitePersistence, reject_secrets, validate_state
 from .writeback import EVENT_STREAM, WriteBackWorker
+
+GATE_LABELS: dict[GateType, str] = {
+    GateType.CLARIFICATION: "clarification",
+    GateType.GATE_1_PLAN: "plan_approval",
+    GateType.GATE_2_MERGE: "pr_merge_approval",
+    GateType.GATE_3_DEPLOY: "deployment_approval",
+}
 
 
 class StandaloneDelivery:
@@ -94,8 +101,9 @@ class Workflow:
         self.planner = planner or PlanAgent(settings=settings, memory=self.memory)
         self._custom_coder = coder is not None
         self._custom_cicd = cicd is not None
-        self.coder = coder or CodeAgent(settings=settings, dry_run=settings.is_standalone)
-        self.cicd = cicd or CicdAgent(settings=settings, dry_run=settings.is_standalone)
+        use_dry_run = settings.is_standalone and not bool(settings.github_token.strip())
+        self.coder = coder or CodeAgent(settings=settings, dry_run=use_dry_run)
+        self.cicd = cicd or CicdAgent(settings=settings, dry_run=use_dry_run)
         self.merge = merge
         self.monitor = monitor
         self.lock = RLock()
@@ -159,7 +167,11 @@ class Workflow:
     def _review(
         self, state: AgentOpsState, gate: GateType, artifact: str, detail: object
     ) -> GateDecision:
-        response = interrupt({"gate": gate.value, "detail": detail})
+        response = interrupt({
+            "gate": gate.value,
+            "active_gate": GATE_LABELS[gate],
+            "detail": detail,
+        })
         decision = GateDecision(
             thread_id=state["thread_id"], gate=gate,
             approved=response["approved"], review_comments=response["comments"],
@@ -200,13 +212,21 @@ class Workflow:
             "retry_count": state["retry_count"] + int(not decision.approved),
         }
 
+    def _default_dry_run(self) -> bool:
+        return self.settings.is_standalone and not bool(self.settings.github_token.strip())
+
     def _code(self, state: AgentOpsState) -> AgentOpsState:
-        if self._custom_coder or "run_coding" in self.coder.__dict__:
+        state_dry_run = bool(state.get("dry_run", self._default_dry_run()))
+        if (
+            self._custom_coder
+            or "run_coding" in self.coder.__dict__
+            or (getattr(self.coder, "_llm", None) is not None and not state_dry_run)
+        ):
             pr = self.coder.run_coding(validate_state(state))
         else:
             node_input = {
                 **state,
-                "dry_run": state.get("dry_run", self.settings.is_standalone),
+                "dry_run": state_dry_run,
             }
             result = code_node(node_input)
             pr = PullRequestArtifact.model_validate(result["pr_artifact"])
@@ -228,7 +248,7 @@ class Workflow:
         else:
             node_input = {
                 **state,
-                "dry_run": state.get("dry_run", self.settings.is_standalone),
+                "dry_run": state.get("dry_run", self._default_dry_run()),
             }
             result = cicd_node(node_input)
             pr = PullRequestArtifact.model_validate(result["pr_artifact"])
@@ -257,6 +277,18 @@ class Workflow:
                 "current_gate": None,
                 "error": f"CI validation failed (retry {retry_count}/{self.max_retries})",
             }
+        if ci_status == "failed":
+            return {
+                "pr_artifact": record,
+                "pull_request": record,
+                "retry_count": retry_count,
+                "status": WorkflowStatus.WAITING_GATE_2,
+                "current_gate": GateType.GATE_2_MERGE,
+                "error": (
+                    f"CI failed after {self.max_retries} attempt(s); "
+                    "human PR merge approval required."
+                ),
+            }
         return {
             "pr_artifact": record,
             "pull_request": record,
@@ -279,7 +311,16 @@ class Workflow:
             return "merge_review"
         if ci_status == "failed" and retry_count < self.max_retries:
             return "code"
+        if ci_status == "failed":
+            return "merge_review"
         return END
+
+    @staticmethod
+    def _route_after_merge_review(state: AgentOpsState) -> str:
+        if state.get("status") == WorkflowStatus.REJECTED:
+            comments = str(state.get("review_comments", "") or "").strip()
+            return "code" if comments else END
+        return "merge"
 
     def _gate2(self, state: AgentOpsState) -> AgentOpsState:
         decision = self._review(
@@ -292,7 +333,25 @@ class Workflow:
         self.store.require_merge_approval(state["thread_id"], _artifact_id(state))
         if self.merge is not None:
             self.merge(validate_state(state))
-        return {"current_gate": GateType.GATE_3_DEPLOY}
+            return {
+                "status": WorkflowStatus.WAITING_GATE_3,
+                "current_gate": GateType.GATE_3_DEPLOY,
+            }
+        node_input = {
+            **state,
+            "dry_run": state.get("dry_run", self._default_dry_run()),
+        }
+        result = merge_node(node_input)
+        record = PullRequestArtifact.model_validate(
+            result["pr_artifact"]
+        ).model_dump(mode="json")
+        reject_secrets(record)
+        return {
+            "pr_artifact": record,
+            "pull_request": record,
+            "status": WorkflowStatus.WAITING_GATE_3,
+            "current_gate": GateType.GATE_3_DEPLOY,
+        }
 
     def _gate3(self, state: AgentOpsState) -> AgentOpsState:
         decision = self._review(
@@ -308,7 +367,7 @@ class Workflow:
         else:
             node_input = {
                 **state,
-                "dry_run": state.get("dry_run", self.settings.is_standalone),
+                "dry_run": state.get("dry_run", self._default_dry_run()),
             }
             result = deploy_node(node_input)
             deployment = DeploymentArtifact.model_validate(
@@ -373,6 +432,8 @@ class Workflow:
                 self._validate, "cicd", "Validate change", ("pr_artifact", "pull_request"),
                 lambda result: "CI validation failed. Retrying code generation."
                 if result["status"] == WorkflowStatus.CODING
+                else "CI failed after max retries. Escalated for human PR merge approval."
+                if result["status"] == WorkflowStatus.WAITING_GATE_2 and result.get("error")
                 else "CI validation failed. The workflow stops here."
                 if result["status"] == WorkflowStatus.FAILED
                 else "Standalone delivery simulated a passing build."
@@ -380,9 +441,10 @@ class Workflow:
                 else "CI passed. Human approval is required before merging.",
             )),
             ("merge", self._trace(
-                self._merge, "code", "Merge change", ("pull_request",),
+                self._merge, "code", "Merge change", ("pr_artifact", "pull_request"),
                 "Merge approval recorded. The merge operation is simulated."
-                if self.merge is None else "The merge adapter completed after human approval.",
+                if self.merge is None and self.settings.is_standalone
+                else "Merge node completed after human approval.",
             )),
             ("deploy", self._trace(
                 self._deploy, "cicd", "Deploy change", ("pull_request",),
@@ -423,8 +485,9 @@ class Workflow:
             ["code", "merge_review", END],
         )
         graph.add_conditional_edges(
-            "merge_review", lambda s: "code" if s["status"] == WorkflowStatus.REJECTED
-            else "merge", ["code", "merge"],
+            "merge_review",
+            self._route_after_merge_review,
+            ["code", "merge", END],
         )
         graph.add_edge("merge", "deploy_review")
         graph.add_conditional_edges(
@@ -453,7 +516,7 @@ class Workflow:
         repo_url = (repo_url or "").strip()
         if repo_url:
             reject_secrets(repo_url)
-        resolved_dry_run = self.settings.is_standalone if dry_run is None else bool(dry_run)
+        resolved_dry_run = self._default_dry_run() if dry_run is None else bool(dry_run)
         run_id = uuid4().hex
         with self.lock:
             state = initial_state(
@@ -474,8 +537,16 @@ class Workflow:
             pending = next(
                 (item for task in snapshot.tasks for item in task.interrupts), None
             )
+            active_gate: str | None = None
+            if pending is not None:
+                active_gate = pending.value.get("active_gate")
+                if not active_gate and "questions" in pending.value:
+                    active_gate = GATE_LABELS[GateType.CLARIFICATION]
+                elif not active_gate and pending.value.get("gate"):
+                    active_gate = GATE_LABELS.get(GateType(pending.value["gate"]))
             return {
                 **snapshot.values,
+                "active_gate": active_gate,
                 "pending": {**pending.value, "id": pending.id} if pending else None,
                 "can_retry_planning": pending is None and any(
                     task.name == "plan_work"

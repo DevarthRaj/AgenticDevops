@@ -9,7 +9,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from agents.cicd_agent import CicdAgent, cicd_node, deploy_node
+from agents.cicd_agent import CicdAgent, cicd_node, deploy_node, merge_node
 from integrations.github_client import GitHubAdapter
 from shared.config import Settings, get_settings
 from shared.interfaces import CicdAgentProtocol
@@ -151,16 +151,16 @@ def test_cicd_node_passed_leaves_retry_count_unchanged(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.delenv("GITHUB_TOKEN", raising=False)
-    get_settings.cache_clear()
-    try:
-        state = {
-            "repo_url": "https://github.com/acme/demo",
-            "pr_artifact": _sample_pr().model_dump(),
-            "retry_count": 1,
-        }
-        result = cicd_node(state)
-    finally:
-        get_settings.cache_clear()
+    monkeypatch.setattr(
+        "agents.cicd_agent.pipeline.get_settings",
+        lambda: Settings(_env_file=None),
+    )
+    state = {
+        "repo_url": "https://github.com/acme/demo",
+        "pr_artifact": _sample_pr().model_dump(),
+        "retry_count": 1,
+    }
+    result = cicd_node(state)
 
     artifact = PullRequestArtifact.model_validate(result["pr_artifact"])
     assert artifact.ci_status == "passed"
@@ -172,20 +172,20 @@ def test_cicd_node_failed_increments_retry_count(
 ) -> None:
     monkeypatch.delenv("GITHUB_TOKEN", raising=False)
     monkeypatch.setattr(
+        "agents.cicd_agent.pipeline.get_settings",
+        lambda: Settings(_env_file=None),
+    )
+    monkeypatch.setattr(
         "agents.cicd_agent.pipeline.GitHubAdapter.get_ci_status",
         lambda self, branch_name, repo_url="": "failed",
     )
-    get_settings.cache_clear()
-    try:
-        result = cicd_node(
-            {
-                "repo_url": "https://github.com/acme/demo",
-                "pr_artifact": _sample_pr().model_dump(),
-                "retry_count": 2,
-            }
-        )
-    finally:
-        get_settings.cache_clear()
+    result = cicd_node(
+        {
+            "repo_url": "https://github.com/acme/demo",
+            "pr_artifact": _sample_pr().model_dump(),
+            "retry_count": 2,
+        }
+    )
 
     artifact = PullRequestArtifact.model_validate(result["pr_artifact"])
     assert artifact.ci_status == "failed"
@@ -253,16 +253,16 @@ def test_deploy_raises_runtime_error_when_merge_fails() -> None:
 
 def test_deploy_node_returns_deployment_key(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("GITHUB_TOKEN", raising=False)
-    get_settings.cache_clear()
-    try:
-        result = deploy_node(
-            {
-                "repo_url": "https://github.com/acme/demo",
-                "pr_artifact": _sample_pr(ci_status="passed").model_dump(),
-            }
-        )
-    finally:
-        get_settings.cache_clear()
+    monkeypatch.setattr(
+        "agents.cicd_agent.pipeline.get_settings",
+        lambda: Settings(_env_file=None),
+    )
+    result = deploy_node(
+        {
+            "repo_url": "https://github.com/acme/demo",
+            "pr_artifact": _sample_pr(ci_status="passed").model_dump(),
+        }
+    )
 
     assert set(result.keys()) == {"deployment"}
     deployment = DeploymentArtifact.model_validate(result["deployment"])
@@ -307,3 +307,47 @@ def test_deploy_live_with_docker_enabled_runs_build_and_run(
     assert run_mock.call_count == 2
     assert run_mock.call_args_list[0].args[0][:3] == ["/usr/bin/docker", "build", "-t"]
     assert run_mock.call_args_list[1].args[0][:3] == ["/usr/bin/docker", "run", "-d"]
+
+
+def test_merge_and_deploy_release_are_independent() -> None:
+    github = StubGitHub(merge_result=True)
+    agent = CicdAgent(github=github, dry_run=True)
+    state = {"repo_url": "acme/demo", "pr_artifact": _sample_pr(ci_status="passed")}
+
+    merged_pr = agent.merge(state)
+    assert isinstance(merged_pr, PullRequestArtifact)
+    assert merged_pr.ci_status == "passed"
+    assert len(github.merge_calls) == 1
+
+    deployment = agent.deploy_release(state)
+    assert isinstance(deployment, DeploymentArtifact)
+    assert deployment.container_status == "simulated"
+    # deploy_release must NOT call merge_pull_request again.
+    assert len(github.merge_calls) == 1
+
+
+def test_merge_raises_when_github_merge_returns_false() -> None:
+    github = StubGitHub(merge_result=False)
+    agent = CicdAgent(github=github, dry_run=True)
+
+    with pytest.raises(RuntimeError, match="Failed to merge pull request"):
+        agent.merge({"repo_url": "acme/demo", "pr_artifact": _sample_pr(ci_status="passed")})
+
+
+def test_merge_node_returns_pr_artifact(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    monkeypatch.setattr(
+        "agents.cicd_agent.pipeline.get_settings",
+        lambda: Settings(_env_file=None),
+    )
+    result = merge_node(
+        {
+            "repo_url": "acme/demo",
+            "pr_artifact": _sample_pr(ci_status="passed").model_dump(),
+        }
+    )
+
+    assert set(result.keys()) == {"pr_artifact"}
+    assert PullRequestArtifact.model_validate(result["pr_artifact"]).branch_name == (
+        "feat/AGOPS-101-health-check"
+    )

@@ -60,6 +60,11 @@ class Settings(BaseSettings):
     jira_api_token: str = ""
     jira_project_key: str = Field(default=DEFAULT_JIRA_PROJECT_KEY, min_length=1)
 
+    # --- GitHub & Docker (Track B Code and CI/CD agents) ---
+    github_token: str = ""
+    github_repo: str = ""
+    docker_deploy_enabled: bool = False
+
     # --- Orchestrator persistence ---
     sqlite_db_path: str = DEFAULT_SQLITE_DB_PATH
 

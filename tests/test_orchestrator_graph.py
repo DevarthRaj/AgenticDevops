@@ -72,8 +72,15 @@ def test_build_failure_never_requests_merge(workflow):
         update={"ci_status": "failed"}
     )
     run = respond(workflow, workflow.start("Add a health endpoint"), approved=True)
-    assert run["status"] == "failed"
-    assert run["pending"] is None
+    assert run["pending"]["gate"] == GateType.GATE_2_MERGE
+    assert run["active_gate"] == "pr_merge_approval"
+    assert run["pr_artifact"]["ci_status"] == "failed"
+    assert run["retry_count"] == workflow.max_retries
+    workflow.merge.assert_not_called()
+
+    rejected = respond(workflow, run, approved=False, comments="")
+    assert rejected["status"] == "rejected"
+    assert rejected["pending"] is None
     workflow.merge.assert_not_called()
 
 

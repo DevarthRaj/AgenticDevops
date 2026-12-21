@@ -20,7 +20,7 @@ from integrations.github_client import DEFAULT_DRY_RUN_REPO, GitHubAdapter
 from shared.config import Settings, get_settings
 from shared.schemas import AgentOpsState, DeploymentArtifact, PullRequestArtifact
 
-__all__ = ["CicdAgent", "cicd_node", "deploy_node"]
+__all__ = ["CicdAgent", "cicd_node", "deploy_node", "merge_node"]
 
 DEFAULT_APP_PORT = 8000
 _DOCKER_TAG_RE = re.compile(r"[^a-z0-9._-]+")
@@ -123,8 +123,8 @@ class CicdAgent:
 
         return pr.model_copy(update={"ci_status": "pending"})
 
-    def deploy(self, state: dict[str, Any]) -> DeploymentArtifact:
-        """Merge the approved PR and deploy the build."""
+    def merge(self, state: dict[str, Any]) -> PullRequestArtifact:
+        """Merge the approved PR and return the updated PR artifact."""
         pr = _extract_pr_artifact(state)
         repo_url = str(state.get("repo_url", "") or "").strip()
 
@@ -133,6 +133,12 @@ class CicdAgent:
             raise RuntimeError(
                 f"Failed to merge pull request for branch {pr.branch_name!r}"
             )
+        return pr.model_copy()
+
+    def deploy_release(self, state: dict[str, Any]) -> DeploymentArtifact:
+        """Deploy the already-merged build (no PR merge call)."""
+        pr = _extract_pr_artifact(state)
+        repo_url = str(state.get("repo_url", "") or "").strip()
 
         repo_name = self._resolve_image_repo(repo_url)
         tag_slug = _docker_slug(pr.branch_name, _DOCKER_TAG_RE, "latest", 128)
@@ -167,6 +173,11 @@ class CicdAgent:
             container_status="running",
             endpoint_url=endpoint_url,
         )
+
+    def deploy(self, state: dict[str, Any]) -> DeploymentArtifact:
+        """Merge the approved PR and deploy the build (backward-compatible)."""
+        self.merge(state)
+        return self.deploy_release(state)
 
     # ----------------------------------------------------- CicdAgentProtocol
     def run_validation(self, state: AgentOpsState) -> PullRequestArtifact:
@@ -254,13 +265,22 @@ def cicd_node(state: dict[str, Any]) -> dict[str, Any]:
     return update
 
 
+def merge_node(state: dict[str, Any]) -> dict[str, Any]:
+    """LangGraph-compatible node that merges an approved PR without deploying."""
+    settings = get_settings()
+    dry_run = _is_dry_run(state, settings)
+    agent = CicdAgent(settings=settings, dry_run=dry_run)
+    artifact = agent.merge(state)
+    return {"pr_artifact": artifact.model_dump()}
+
+
 def deploy_node(state: dict[str, Any]) -> dict[str, Any]:
-    """LangGraph-compatible node that merges the PR and deploys the build.
+    """LangGraph-compatible node that deploys an already-merged build.
 
     Updates ``"deployment"`` to match ``AgentOpsState`` in ``shared/schemas.py``.
     """
     settings = get_settings()
     dry_run = _is_dry_run(state, settings)
     agent = CicdAgent(settings=settings, dry_run=dry_run)
-    artifact = agent.deploy(state)
+    artifact = agent.deploy_release(state)
     return {"deployment": artifact.model_dump()}

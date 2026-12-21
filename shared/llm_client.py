@@ -294,6 +294,12 @@ class OpenRouterClient:
         options: dict[str, Any] = {"temperature": temperature}
         if self._uses_kimi_k3(model):
             options = {"extra_body": {"reasoning_effort": "low"}}
+        elif "openrouter.ai" in self.settings.openrouter_base_url:
+            # Mandatory-reasoning models (e.g. z-ai/glm-*) reject "none";
+            # other OpenRouter models disable reasoning with "none" so tokens
+            # go directly to message.content instead of exhausting max_tokens.
+            effort = "minimal" if model.startswith("z-ai/") else "none"
+            options["extra_body"] = {"reasoning": {"effort": effort}}
         response = self.client.chat.completions.create(
             model=model,
             messages=messages,

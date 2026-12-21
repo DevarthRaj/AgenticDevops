@@ -161,7 +161,15 @@
 <script>
   const byId = id => document.getElementById(id);
   const names = {
-    gate_1_plan: "Approve plan", gate_2_merge: "Approve merge", gate_3_deploy: "Approve deployment"
+    gate_1_plan: "Plan approval (plan_approval)",
+    gate_2_merge: "PR merge approval (pr_merge_approval)",
+    gate_3_deploy: "Deployment approval (deployment_approval)"
+  };
+  const gateLabels = {
+    clarification: "clarification",
+    gate_1_plan: "plan_approval",
+    gate_2_merge: "pr_merge_approval",
+    gate_3_deploy: "deployment_approval"
   };
   const cards = new Map();
   const runsById = new Map();
@@ -169,11 +177,11 @@
   const phases = {
     planning: ["Planning", "Drafting the implementation plan."],
     clarifying: ["Clarification needed", "Answer the questions in the review card to continue."],
-    waiting_gate_1: ["Plan review", "Gate 1 ? Review the plan and decide whether coding can begin."],
+    waiting_gate_1: ["plan_approval", "Review the plan and decide whether coding can begin."],
     coding: ["Coding", "Preparing the proposed change."],
     validating: ["Validating", "Checking the proposed change."],
-    waiting_gate_2: ["Merge review", "Gate 2 ? Review the change before merging."],
-    waiting_gate_3: ["Deployment review", "Gate 3 ? Review the change before deploying."],
+    waiting_gate_2: ["pr_merge_approval", "Review the PR and CI result before merging to main."],
+    waiting_gate_3: ["deployment_approval", "PR merged. Review before deploying the release."],
     deploying: ["Deploying", "Running the deployment step."],
     completed: ["Completed", "The workflow finished."],
     rejected: ["Rejected", "The workflow stopped after review."],
@@ -205,8 +213,12 @@
   function popup(run, pending, key) {
     const card = add(byId("hitl-popups"), "form", "");
     card.className = "card toast";
+    const activeGate = pending.active_gate
+      || (pending.questions ? "clarification" : gateLabels[pending.gate] || pending.gate);
     card.dataset.gate = pending.gate || "clarification";
+    card.dataset.activeGate = activeGate;
     add(card, "h3", pending.questions ? "Clarification needed" : names[pending.gate]);
+    add(card, "p", "Active gate: " + activeGate).className = "muted";
     add(card, "p", run.requirement);
     if (pending.questions) {
       const list = add(card, "ul", "");
@@ -239,7 +251,7 @@
       const clicked = event.submitter || (approved === false
         ? event.currentTarget : card.querySelector('button[type="submit"]'));
       const label = clicked.textContent;
-      const action = reviewAction(pending, approved);
+      const action = reviewAction(pending, approved, input.value);
       const payload = {
         pending_id: pending.id, approved,
         ...(pending.questions ? {answer: input.value} : {comments: input.value})
@@ -283,7 +295,7 @@
     cards.set(key, card);
   }
 
-  function reviewAction(pending, approved) {
+  function reviewAction(pending, approved, comments = "") {
     if (pending.questions) return {label: "Planning", detail: "Applying your clarification."};
     if (pending.gate === "gate_1_plan" && !approved) {
       return {label: "Planning", detail: "Revising the plan with your feedback."};
@@ -292,10 +304,18 @@
       return {label: "Processing approval", detail: "Saving the approved plan to Jira and starting delivery."};
     }
     if (pending.gate === "gate_2_merge" && approved) {
-      return {label: "Merging", detail: "Recording your approval and processing the merge."};
+      return {label: "Merging", detail: "Recording your approval and merging the PR to main."};
+    }
+    if (pending.gate === "gate_2_merge" && !approved) {
+      return comments.trim()
+        ? {label: "Reworking", detail: "Sending your feedback back to the Code Agent."}
+        : {label: "Rejecting", detail: "Stopping the workflow without merging."};
     }
     if (pending.gate === "gate_3_deploy" && approved) {
       return {label: "Deploying", detail: "Recording your approval and starting deployment."};
+    }
+    if (pending.gate === "gate_3_deploy" && !approved) {
+      return {label: "Rejecting", detail: "Leaving the PR merged on main without deploying."};
     }
     return {label: "Processing rejection", detail: "Recording your decision and feedback."};
   }
@@ -340,6 +360,9 @@
       const tone = action ? "working" : needsRetry || run.status === "failed" ? "failed"
         : run.status === "completed" ? "completed" : run.pending ? "waiting" : "";
       status.className = "status " + tone;
+      if (run.active_gate && !action) {
+        add(row, "p", "Active gate: " + run.active_gate).className = "muted";
+      }
       if (explanation) add(row, "p", explanation);
       if (run.error && !action) add(row, "p", run.error);
       if (needsRetry) {
