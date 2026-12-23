@@ -54,6 +54,7 @@ ENV_VAR_NAMES = [
     "JIRA_PROJECT_KEY",
     "SQLITE_DB_PATH",
     "AGENTOPS_MODE",
+    "AGENTOPS_LIVE_PLANNING",
 ]
 
 
@@ -261,8 +262,11 @@ def test_state_annotations_cover_every_contract() -> None:
         "clarifications",
         "plan",
         "pull_request",
+        "pr_artifact",
         "deployment",
         "incident",
+        "repo_url",
+        "dry_run",
         "current_gate",
         "status",
         "review_comments",
@@ -550,3 +554,121 @@ def test_structured_retries_empty_completion() -> None:
 
     assert client.structured("Plan a readiness check", PlanArtifact).epic_title == "Readiness"
     assert len(fake.calls) == 2
+
+
+def test_chat_retries_transient_openai_errors_with_backoff(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+    import openai
+
+    sleeps: list[float] = []
+    monkeypatch.setattr("shared.llm_client.time.sleep", sleeps.append)
+    request = httpx.Request("POST", "https://openrouter.ai/api/v1/chat/completions")
+    errors = [
+        openai.InternalServerError(
+            "502 Bad Gateway",
+            response=httpx.Response(502, request=request),
+            body=None,
+        ),
+        openai.APIConnectionError(request=request),
+        openai.RateLimitError(
+            "429 Too Many Requests",
+            response=httpx.Response(429, request=request),
+            body=None,
+        ),
+    ]
+    success = SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content="recovered"))],
+        usage=None,
+    )
+    attempts = 0
+
+    def fake_create(**kwargs):
+        nonlocal attempts
+        if attempts < len(errors):
+            err = errors[attempts]
+            attempts += 1
+            raise err
+        attempts += 1
+        return success
+
+    fake = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=fake_create)))
+    client = OpenRouterClient(settings=Settings(_env_file=None), client=fake, max_retries=0)
+
+    assert client.complete("hello") == "recovered"
+    assert attempts == 4
+    assert sleeps == [2.0, 4.0, 8.0]
+
+
+def test_chat_raises_after_exhausting_transient_retries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+    import openai
+
+    sleeps: list[float] = []
+    monkeypatch.setattr("shared.llm_client.time.sleep", sleeps.append)
+    request = httpx.Request("POST", "https://openrouter.ai/api/v1/chat/completions")
+
+    def always_fail(**kwargs):
+        raise openai.RateLimitError(
+            "429 Too Many Requests",
+            response=httpx.Response(429, request=request),
+            body=None,
+        )
+
+    fake = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=always_fail)))
+    client = OpenRouterClient(settings=Settings(_env_file=None), client=fake, max_retries=0)
+
+    with pytest.raises(openai.RateLimitError):
+        client.complete("hello")
+    assert sleeps == [2.0, 4.0, 8.0]
+
+
+@pytest.mark.parametrize(
+    ("base_url", "expected_tokens", "expect_think_false"),
+    [
+        ("https://generativelanguage.googleapis.com/v1beta/openai/", 32768, False),
+        ("https://openrouter.ai/api/v1", 32768, False),
+        ("http://localhost:11434/v1", 8192, True),
+        ("http://127.0.0.1:11434/v1", 8192, True),
+    ],
+)
+def test_chat_selects_max_tokens_and_ollama_extra_body(
+    base_url: str, expected_tokens: int, expect_think_false: bool
+) -> None:
+    cfg = Settings(_env_file=None, openrouter_base_url=base_url)
+    fake = _FakeOpenAI(["ok"])
+    client = OpenRouterClient(settings=cfg, client=fake, max_retries=0)
+
+    assert client.complete("hello") == "ok"
+    call = fake.calls[0]
+    assert call["max_tokens"] == expected_tokens
+    if expect_think_false:
+        assert call["extra_body"] == {"think": False}
+    else:
+        assert call.get("extra_body", {}).get("think") is None
+
+
+def test_structured_logs_finish_reason_on_parse_failure(caplog: pytest.LogCaptureFixture) -> None:
+    truncated = SimpleNamespace(
+        choices=[
+            SimpleNamespace(
+                message=SimpleNamespace(content='{"epic_title": "Cut off'),
+                finish_reason="length",
+            )
+        ],
+        usage=None,
+    )
+    fake = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=lambda **kwargs: truncated))
+    )
+    client = OpenRouterClient(settings=Settings(_env_file=None), client=fake, max_retries=0)
+
+    with caplog.at_level("WARNING", logger="shared.llm_client"), pytest.raises(
+        StructuredOutputError
+    ):
+        client.structured("Plan it", PlanArtifact)
+
+    assert "finish_reason='length'" in caplog.text

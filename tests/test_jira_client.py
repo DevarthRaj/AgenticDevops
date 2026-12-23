@@ -14,6 +14,7 @@ from integrations.jira_client import (
     EPIC_LINK_FIELD,
     JiraAdapter,
     JiraIntegrationError,
+    _sanitize_summary,
 )
 from shared.config import Settings
 from shared.schemas import IncidentReport, RiskLevel, UserStory
@@ -302,3 +303,42 @@ def test_add_comment_failure_is_wrapped(adapter: JiraAdapter, jira_mock) -> None
 
     with pytest.raises(JiraIntegrationError, match="add comment"):
         adapter.add_comment("AGOPS-404", "Gate 1 approved")
+
+
+def test_sanitize_summary_collapses_whitespace_and_truncates() -> None:
+    assert _sanitize_summary("  Hello\n\tworld   again  ") == "Hello world again"
+    long_text = "word " * 80
+    sanitized = _sanitize_summary(long_text)
+    assert len(sanitized) <= 250
+    assert sanitized.endswith("...")
+    assert "\n" not in sanitized
+
+
+def test_create_epic_and_story_sanitize_long_multiline_summaries(
+    adapter: JiraAdapter, jira_mock
+) -> None:
+    long_epic = "Epic line 1\n" + ("E" * 300)
+    adapter.create_epic(long_epic, "Detailed epic steps")
+    epic_fields = fields_of(jira_mock)
+    assert "\n" not in epic_fields["summary"]
+    assert len(epic_fields["summary"]) <= 250
+    assert epic_fields["summary"].endswith("...")
+    assert long_epic in epic_fields["description"]
+    assert "Detailed epic steps" in epic_fields["description"]
+
+    long_story = "Story line 1\n" + ("S" * 300)
+    adapter.create_story(UserStory(summary=long_story, description="Short body"))
+    story_fields = fields_of(jira_mock)
+    assert "\n" not in story_fields["summary"]
+    assert len(story_fields["summary"]) <= 250
+    assert story_fields["summary"].endswith("...")
+    assert long_story in story_fields["description"]
+    assert "Short body" in story_fields["description"]
+
+    long_alert = "Alert\n" + ("A" * 300)
+    adapter.create_incident(IncidentReport(alert_name=long_alert, severity=RiskLevel.HIGH))
+    incident_fields = fields_of(jira_mock)
+    assert "\n" not in incident_fields["summary"]
+    assert len(incident_fields["summary"]) <= 250
+    assert incident_fields["summary"].endswith("...")
+    assert long_alert in incident_fields["description"]

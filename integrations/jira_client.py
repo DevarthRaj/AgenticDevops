@@ -28,18 +28,29 @@ from jira import JIRA
 from shared.config import Settings, get_settings
 from shared.schemas import IncidentReport, RiskLevel, UserStory
 
-__all__ = ["EPIC_LINK_FIELD", "JiraAdapter", "JiraIntegrationError"]
+__all__ = ["EPIC_LINK_FIELD", "JiraAdapter", "JiraIntegrationError", "_sanitize_summary"]
 
 #: Field that links a Story to its Epic on classic (company-managed) projects.
 EPIC_LINK_FIELD = "customfield_10014"
 
 AGENTOPS_LABEL = "agentops"
 INCIDENT_LABEL = "incident"
+JIRA_SUMMARY_MAX_LEN = 250
 
 #: First synthetic key handed out in dry-run mode (AGOPS-1001, AGOPS-1002, ...).
 DRY_RUN_KEY_BASE = 1000
 
 T = TypeVar("T")
+
+
+def _sanitize_summary(text: str, max_len: int = JIRA_SUMMARY_MAX_LEN) -> str:
+    """Collapse whitespace/newlines and truncate cleanly to ``max_len`` chars."""
+    cleaned = " ".join(text.split())
+    if len(cleaned) <= max_len:
+        return cleaned
+    if max_len <= 3:
+        return cleaned[:max_len]
+    return cleaned[: max_len - 3].rstrip() + "..."
 
 
 class JiraIntegrationError(RuntimeError):
@@ -99,10 +110,19 @@ class JiraAdapter:
         if self.dry_run:
             return self._next_dry_run_key()
 
+        full_title = title.strip()
+        body = description.strip()
+        if not body:
+            epic_description = full_title
+        elif len(" ".join(full_title.split())) > JIRA_SUMMARY_MAX_LEN and full_title not in body:
+            epic_description = f"{full_title}\n\n{body}"
+        else:
+            epic_description = body
+
         fields = {
             "project": {"key": self.project_key},
-            "summary": title.strip(),
-            "description": (description.strip() or title.strip()),
+            "summary": _sanitize_summary(title),
+            "description": epic_description,
             "issuetype": {"name": "Epic"},
             "labels": [AGENTOPS_LABEL],
         }
@@ -118,7 +138,7 @@ class JiraAdapter:
 
         fields: dict[str, Any] = {
             "project": {"key": self.project_key},
-            "summary": story.summary.strip(),
+            "summary": _sanitize_summary(story.summary),
             "description": self._story_description(story),
             "issuetype": {"name": "Story"},
             "labels": self._labels(story.risk_level),
@@ -139,10 +159,17 @@ class JiraAdapter:
             return self._next_dry_run_key()
 
         labels = [*self._labels(incident.severity), INCIDENT_LABEL]
+        raw_summary = self._incident_summary(incident)
+        inc_description = self._incident_description(incident)
+        if (
+            len(" ".join(raw_summary.split())) > JIRA_SUMMARY_MAX_LEN
+            and raw_summary not in inc_description
+        ):
+            inc_description = f"{raw_summary}\n\n{inc_description}"
         fields = {
             "project": {"key": self.project_key},
-            "summary": self._incident_summary(incident),
-            "description": self._incident_description(incident),
+            "summary": _sanitize_summary(raw_summary),
+            "description": inc_description,
             "issuetype": {"name": "Bug"},
             "labels": labels,
         }
@@ -222,7 +249,17 @@ class JiraAdapter:
 
     @staticmethod
     def _story_description(story: UserStory) -> str:
-        lines = [story.description.strip() or story.summary.strip()]
+        raw_summary = story.summary.strip()
+        raw_desc = story.description.strip()
+        if not raw_desc:
+            lines = [raw_summary]
+        elif (
+            len(" ".join(raw_summary.split())) > JIRA_SUMMARY_MAX_LEN
+            and raw_summary not in raw_desc
+        ):
+            lines = [raw_summary, "", raw_desc]
+        else:
+            lines = [raw_desc]
         criteria = [c.strip() for c in story.acceptance_criteria if c.strip()]
         if criteria:
             lines.extend(["", "h3. Acceptance criteria", ""])

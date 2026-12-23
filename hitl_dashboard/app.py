@@ -10,6 +10,7 @@ from pathlib import Path
 from threading import Event, Thread
 from typing import Literal
 
+from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel, Field
@@ -18,10 +19,12 @@ from agents.plan_agent import PlanAgent
 from integrations.jira_client import JiraAdapter
 from orchestrator.graph import StandaloneDelivery, Workflow
 from orchestrator.persistence import reject_secrets
-from shared.config import DEFAULT_OPENROUTER_API_KEY, get_settings
+from shared.config import DEFAULT_OPENROUTER_API_KEY, Settings, get_settings
 from shared.llm_client import LLMError, OpenRouterClient
 
 from .test_runs import CHECKS, UNAVAILABLE, DashboardChecks
+
+load_dotenv()
 
 _PAGE = Path(__file__).with_name("dashboard.html")
 _REPO_ROOT = _PAGE.parent.parent
@@ -30,6 +33,8 @@ _REPO_ROOT = _PAGE.parent.parent
 class Submission(BaseModel):
     requirement: str = Field(min_length=1)
     source_type: str = "feature"
+    repo_url: str = ""
+    dry_run: bool | None = None
 
 
 class TestSelection(BaseModel):
@@ -45,20 +50,30 @@ class Review(BaseModel):
 
 
 def service_status(service: Workflow | None = None) -> dict:
-    settings = get_settings()
+    settings = service.settings if service is not None else get_settings()
     planner = service.planner if service is not None else None
     jira = getattr(planner, "jira", None)
     openrouter_ready = settings.openrouter_api_key.strip() not in {
         "", DEFAULT_OPENROUTER_API_KEY,
     }
+    openrouter_live = (
+        getattr(planner, "llm", None) is not None
+        or (openrouter_ready and settings.agentops_live_planning)
+    )
+    github_mode = "live" if settings.github_token.strip() else "dry-run"
+    docker_mode = "live" if settings.docker_deploy_enabled else "simulated"
     return {
         "OPENROUTER_API_KEY": "configured" if openrouter_ready else "missing or placeholder",
         "JIRA_API_TOKEN": "configured" if settings.jira_configured else "Jira settings incomplete",
-        "OpenRouter": "live" if getattr(planner, "llm", None) is not None else "offline",
+        "OpenRouter": "live" if openrouter_live else "offline",
         "Jira": "live" if jira is not None and not jira.dry_run else "dry-run",
         "Memory": type(service.memory.backend).__name__ if service else "InMemoryBackend",
         "SQLite": "local",
-        "GitHub and deployment": "simulated",
+        "GitHub": github_mode,
+        "Deployment": docker_mode,
+        "GitHub and deployment": (
+            f"GitHub: {github_mode}, Deployment: {docker_mode}"
+        ),
     }
 
 
@@ -68,10 +83,12 @@ def _track_config() -> ConfigParser:
     return config
 
 
-def _live_planning_enabled(config: ConfigParser) -> bool:
+def _live_planning_enabled(config: ConfigParser, settings: Settings | None = None) -> bool:
     override = getenv("AGENTOPS_LIVE_PLANNING")
     if override is not None:
-        return override == "1"
+        return override.strip().lower() in {"1", "true", "yes"}
+    if settings is not None and settings.agentops_live_planning:
+        return True
 
     return config.getboolean("track_a", "live_planning", fallback=False)
 
@@ -81,19 +98,27 @@ def _build_workflow() -> Workflow:
     settings = get_settings().model_copy(update={
         "redis_enabled": config.getboolean("track_a", "redis_memory", fallback=False),
     })
-    if not _live_planning_enabled(config):
+    if not _live_planning_enabled(config, settings):
         return Workflow(settings=settings)
-    status = service_status()
-    if status["OPENROUTER_API_KEY"] != "configured" or not settings.jira_configured:
+    if (
+        settings.openrouter_api_key.strip() in {"", DEFAULT_OPENROUTER_API_KEY}
+        or not settings.jira_configured
+    ):
         raise RuntimeError("Live planning requires OpenRouter and Jira settings in .env")
 
     workflow = Workflow(settings=settings)
+    llm_client = OpenRouterClient(settings=settings)
     workflow.planner = PlanAgent(
         settings=settings,
-        llm=OpenRouterClient(settings=settings),
+        llm=llm_client,
         jira=JiraAdapter(settings=settings, epic_link_field="parent"),
         memory=workflow.memory,
     )
+    coder_cls_attr = getattr(type(workflow.coder), "llm", None)
+    if (isinstance(coder_cls_attr, property) and coder_cls_attr.fset is not None) or (
+        coder_cls_attr is None and "llm" in getattr(workflow.coder, "__dict__", {})
+    ):
+        workflow.coder.llm = llm_client
     return workflow
 
 
@@ -225,12 +250,23 @@ def create_app(workflow: Workflow | None = None) -> FastAPI:
 
     @app.post("/api/runs", status_code=201)
     def submit(body: Submission, request: Request) -> dict:
+        service = request.app.state.workflow
+        has_github_token = bool(service.settings.github_token.strip())
+        if body.dry_run is not None:
+            dry_run = body.dry_run
+        else:
+            dry_run = service.settings.is_standalone and not has_github_token
         try:
-            return request.app.state.workflow.start(body.requirement, body.source_type)
+            return service.start(
+                body.requirement,
+                body.source_type,
+                repo_url=body.repo_url,
+                dry_run=dry_run,
+            )
         except LLMError as exc:
             raise HTTPException(
                 status_code=502,
-                detail="OpenRouter did not return a usable plan. Try again or change the model.",
+                detail=f"OpenRouter error: {exc}",
             ) from exc
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -251,7 +287,7 @@ def create_app(workflow: Workflow | None = None) -> FastAPI:
         except LLMError as exc:
             raise HTTPException(
                 status_code=502,
-                detail="OpenRouter still did not return a usable plan.",
+                detail=f"OpenRouter error: {exc}",
             ) from exc
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -267,7 +303,7 @@ def create_app(workflow: Workflow | None = None) -> FastAPI:
         except LLMError as exc:
             raise HTTPException(
                 status_code=502,
-                detail="OpenRouter did not return a usable plan. Try again or change the model.",
+                detail=f"OpenRouter error: {exc}",
             ) from exc
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
