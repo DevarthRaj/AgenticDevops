@@ -8,7 +8,7 @@ from typing import Protocol
 
 from pydantic import BaseModel, Field
 
-from integrations.jira_client import JiraAdapter
+from integrations.jira_client import JiraAdapter, _sanitize_summary
 from shared.config import Settings, get_settings
 from shared.llm_client import OpenRouterClient
 from shared.memory import SharedMemoryClient
@@ -87,7 +87,7 @@ class PlanAgent:
     ) -> None:
         settings = settings or get_settings()
         self.llm = llm
-        if self.llm is None and not settings.is_standalone:
+        if self.llm is None and (not settings.is_standalone or settings.agentops_live_planning):
             self.llm = OpenRouterClient(settings=settings)
         self.analyzer = ConversationAnalyzer(self.llm)
         self.jira = jira if jira is not None else JiraAdapter(
@@ -189,15 +189,47 @@ class PlanAgent:
         self, plan: PlanArtifact, *, previous: PlanArtifact | None = None
     ) -> PlanArtifact:
         if not plan.jira_issue_key:
-            plan.jira_issue_key = self.jira.create_epic(
-                plan.epic_title, "\n".join(plan.implementation_steps)
-            )
+            raw_title = plan.epic_title.strip()
+            epic_summary = _sanitize_summary(raw_title)
+            steps_text = "\n".join(plan.implementation_steps)
+            if (
+                raw_title
+                and raw_title != epic_summary
+                and raw_title not in steps_text
+                and len(" ".join(raw_title.split())) > len(epic_summary)
+            ):
+                epic_description = (
+                    f"{raw_title}\n\n{steps_text}" if steps_text else raw_title
+                )
+            else:
+                epic_description = steps_text
+            plan.jira_issue_key = self.jira.create_epic(epic_summary, epic_description)
         previous_keys = {
             story.summary: story.jira_key for story in previous.user_stories
         } if previous else {}
         for story in plan.user_stories:
+            raw_summary = story.summary.strip()
+            safe_summary = _sanitize_summary(raw_summary)
+            if (
+                len(" ".join(raw_summary.split())) > len(safe_summary)
+                and raw_summary not in story.description
+            ):
+                full_desc = (
+                    f"{raw_summary}\n\n{story.description.strip()}"
+                    if story.description.strip()
+                    else raw_summary
+                )
+                story_for_jira = story.model_copy(
+                    update={"summary": safe_summary, "description": full_desc}
+                )
+            elif raw_summary != safe_summary:
+                story_for_jira = story.model_copy(update={"summary": safe_summary})
+            else:
+                story_for_jira = story
             story.jira_key = (
-                story.jira_key or previous_keys.get(story.summary)
-                or self.jira.create_story(story, plan.jira_issue_key)
+                story.jira_key
+                or previous_keys.get(story.summary)
+                or previous_keys.get(safe_summary)
+                or self.jira.create_story(story_for_jira, plan.jira_issue_key)
             )
         return plan

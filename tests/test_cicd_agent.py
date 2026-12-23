@@ -381,6 +381,48 @@ def test_deploy_parses_expose_port_from_existing_dockerfile(
             "running",
             "http://localhost:8080",
         ),
+        (
+            {"services/api/pom.xml": "<dependency>spring-boot-starter-web</dependency>"},
+            "FROM maven:3.9-eclipse-temurin-21",
+            "running",
+            "http://localhost:8080",
+        ),
+        (
+            {
+                "cmd/svc/go.mod": "module example.com/svc\n",
+                "cmd/svc/main.go": 'import "net/http"\n',
+            },
+            "FROM golang:1.24-alpine",
+            "running",
+            "http://localhost:8080",
+        ),
+        (
+            {
+                "src/main.c": "int main(void) { return 0; }\n",
+                "src/Makefile": "all:\n\tgcc main.c -o app\n",
+            },
+            "FROM gcc:14 AS build",
+            "verified",
+            "",
+        ),
+        (
+            {"site/about.html": "<h1>About</h1>"},
+            "FROM nginx:alpine",
+            "running",
+            "http://localhost:80",
+        ),
+        (
+            {"web/package.json": '{"scripts": {"start": "node index.js"}}'},
+            "FROM node:20-alpine",
+            "running",
+            "http://localhost:3000",
+        ),
+        (
+            {"backend/requirements.txt": "flask\n", "backend/app.py": "from flask import Flask\n"},
+            "FROM python:3.12-slim",
+            "running",
+            "http://localhost:8000",
+        ),
     ],
 )
 def test_deploy_auto_generates_dockerfile_per_stack(
@@ -459,6 +501,24 @@ def test_deploy_clones_main_when_build_context_is_dot(
     assert commands[1][:3] == ["/usr/bin/docker", "build", "-t"]
     assert commands[2][:3] == ["/usr/bin/docker", "rm", "-f"]
     assert commands[3][:3] == ["/usr/bin/docker", "run", "-d"]
+
+
+def test_deploy_raises_when_no_dockerfile_and_unknown_stack(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    (tmp_path / "README.md").write_text("# Empty repo\n", encoding="utf-8")
+    monkeypatch.setattr("agents.cicd_agent.pipeline.shutil.which", lambda name: "/usr/bin/docker")
+
+    agent = CicdAgent(github=StubGitHub(), dry_run=False)
+    with pytest.raises(RuntimeError, match="could not be auto-detected"):
+        agent.deploy_release(
+            {
+                "repo_url": "acme/empty",
+                "pr_artifact": _sample_pr(ci_status="passed"),
+                "docker_deploy": True,
+                "repo_path": str(tmp_path),
+            }
+        )
 
 
 def test_merge_and_deploy_release_are_independent() -> None:

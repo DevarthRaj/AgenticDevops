@@ -119,10 +119,37 @@ def _python_server_cmd(context_path: Path) -> str:
     return '["python", "-m", "http.server", "8000"]'
 
 
+_C_SERVER_RE = re.compile(
+    r"\b(libmicrohttpd|mongoose|listen\s*\(|SOCK_STREAM|http_server)\b",
+    re.IGNORECASE,
+)
+_SKIP_DIRS = frozenset(
+    {".git", "node_modules", "__pycache__", ".venv", "venv", "target", "dist"}
+)
+
+
+def _find_files(context_path: Path, pattern: str) -> list[Path]:
+    """Recursively find files matching ``pattern``, skipping build/vendor dirs."""
+    matches = [
+        path
+        for path in context_path.rglob(pattern)
+        if path.is_file() and not (_SKIP_DIRS & set(path.relative_to(context_path).parts[:-1]))
+    ]
+    return sorted(matches, key=lambda p: (len(p.relative_to(context_path).parts), str(p)))
+
+
 def _detect_and_generate_dockerfile(context_path: Path) -> tuple[str, bool]:
-    """Detect project stack from marker files and return ``(dockerfile, is_server)``."""
-    pkg_json = context_path / "package.json"
-    if pkg_json.is_file():
+    """Safety-net Dockerfile generator when the LLM omits ``Dockerfile``.
+
+    Recursively inspects marker files (``package.json``, ``requirements.txt`` /
+    ``pyproject.toml``, ``pom.xml``, ``go.mod``, ``Makefile`` / ``*.c``, and
+    ``*.html``) and returns ``(dockerfile_text, is_server)``.
+    """
+    pkg_matches = _find_files(context_path, "package.json")
+    if pkg_matches:
+        pkg_json = pkg_matches[0]
+        rel_dir = pkg_json.parent.relative_to(context_path).as_posix()
+        sub_prefix = "" if rel_dir == "." else f"{rel_dir}/"
         raw_pkg = _read_text_safe(pkg_json)
         try:
             pkg = json.loads(raw_pkg) if raw_pkg else {}
@@ -141,13 +168,14 @@ def _detect_and_generate_dockerfile(context_path: Path) -> tuple[str, bool]:
         has_spa_build = bool(scripts.get("build")) and any(
             name in deps for name in ("react", "vite", "vue", "@angular/core")
         )
+        copy_src = "." if rel_dir == "." else rel_dir
         if has_spa_build and not has_start:
             return (
                 "FROM node:20-alpine AS build\n"
                 "WORKDIR /app\n"
-                "COPY package*.json ./\n"
+                f"COPY {sub_prefix}package*.json ./\n"
                 "RUN if [ -f package-lock.json ]; then npm ci; else npm install; fi\n"
-                "COPY . .\n"
+                f"COPY {copy_src} .\n"
                 "RUN npm run build\n"
                 "FROM nginx:alpine\n"
                 "COPY --from=build /app/dist /usr/share/nginx/html\n"
@@ -158,9 +186,9 @@ def _detect_and_generate_dockerfile(context_path: Path) -> tuple[str, bool]:
             return (
                 "FROM node:20-alpine\n"
                 "WORKDIR /app\n"
-                "COPY package*.json ./\n"
+                f"COPY {sub_prefix}package*.json ./\n"
                 "RUN if [ -f package-lock.json ]; then npm ci; else npm install; fi\n"
-                "COPY . .\n"
+                f"COPY {copy_src} .\n"
                 "EXPOSE 3000\n"
                 'CMD ["npm", "start"]\n',
                 True,
@@ -168,39 +196,36 @@ def _detect_and_generate_dockerfile(context_path: Path) -> tuple[str, bool]:
         return (
             "FROM node:20-alpine\n"
             "WORKDIR /app\n"
-            "COPY package*.json ./\n"
+            f"COPY {sub_prefix}package*.json ./\n"
             "RUN if [ -f package-lock.json ]; then npm ci; else npm install; fi\n"
-            "COPY . .\n"
+            f"COPY {copy_src} .\n"
             'CMD ["node", "--version"]\n',
             False,
         )
 
-    if (context_path / "index.html").is_file():
-        return (
-            "FROM nginx:alpine\n"
-            "COPY . /usr/share/nginx/html\n"
-            "EXPOSE 80\n",
-            True,
-        )
-
-    req_txt = context_path / "requirements.txt"
-    pyproject = context_path / "pyproject.toml"
-    if req_txt.is_file() or pyproject.is_file():
-        evidence = _read_text_safe(req_txt) + "\n" + _read_text_safe(pyproject)
-        for py_file in sorted(context_path.glob("*.py"))[:10]:
+    req_matches = _find_files(context_path, "requirements.txt")
+    pyproject_matches = _find_files(context_path, "pyproject.toml")
+    if req_matches or pyproject_matches:
+        manifest = req_matches[0] if req_matches else pyproject_matches[0]
+        app_dir = manifest.parent
+        rel_dir = app_dir.relative_to(context_path).as_posix()
+        rel_manifest = manifest.relative_to(context_path).as_posix()
+        copy_src = "." if rel_dir == "." else rel_dir
+        evidence = _read_text_safe(manifest)
+        for py_file in _find_files(app_dir, "*.py")[:10]:
             evidence += "\n" + _read_text_safe(py_file)
         install_step = (
-            "COPY requirements.txt .\nRUN pip install --no-cache-dir -r requirements.txt\n"
-            if req_txt.is_file()
-            else "COPY pyproject.toml .\nRUN pip install --no-cache-dir .\n"
+            f"COPY {rel_manifest} .\nRUN pip install --no-cache-dir -r {manifest.name}\n"
+            if manifest.name == "requirements.txt"
+            else f"COPY {rel_manifest} .\nRUN pip install --no-cache-dir .\n"
         )
         if _PY_SERVER_RE.search(evidence):
-            cmd = _python_server_cmd(context_path)
+            cmd = _python_server_cmd(app_dir)
             return (
                 "FROM python:3.12-slim\n"
                 "WORKDIR /app\n"
                 f"{install_step}"
-                "COPY . .\n"
+                f"COPY {copy_src} .\n"
                 "EXPOSE 8000\n"
                 f"CMD {cmd}\n",
                 True,
@@ -209,42 +234,22 @@ def _detect_and_generate_dockerfile(context_path: Path) -> tuple[str, bool]:
             "FROM python:3.12-slim\n"
             "WORKDIR /app\n"
             f"{install_step}"
-            "COPY . .\n"
+            f"COPY {copy_src} .\n"
             'CMD ["python", "--version"]\n',
             False,
         )
 
-    go_mod = context_path / "go.mod"
-    if go_mod.is_file():
-        evidence = _read_text_safe(go_mod)
-        for go_file in sorted(context_path.rglob("*.go"))[:10]:
-            evidence += "\n" + _read_text_safe(go_file)
-        is_server = bool(_GO_SERVER_RE.search(evidence))
-        expose_line = "EXPOSE 8080\n" if is_server else ""
-        return (
-            "FROM golang:1.24-alpine AS build\n"
-            "WORKDIR /app\n"
-            "COPY go.* ./\n"
-            "RUN go mod download\n"
-            "COPY . .\n"
-            "RUN go build -o /app/server ./...\n"
-            "FROM alpine:3.20\n"
-            "WORKDIR /app\n"
-            "COPY --from=build /app/server /app/server\n"
-            f"{expose_line}"
-            'CMD ["/app/server"]\n',
-            is_server,
-        )
-
-    pom_xml = context_path / "pom.xml"
-    if pom_xml.is_file():
+    pom_matches = _find_files(context_path, "pom.xml")
+    if pom_matches:
+        pom_xml = pom_matches[0]
+        rel_dir = pom_xml.parent.relative_to(context_path).as_posix()
+        copy_src = "." if rel_dir == "." else rel_dir
         is_server = bool(_JAVA_SERVER_RE.search(_read_text_safe(pom_xml)))
         expose_line = "EXPOSE 8080\n" if is_server else ""
         return (
             "FROM maven:3.9-eclipse-temurin-21 AS build\n"
             "WORKDIR /app\n"
-            "COPY pom.xml .\n"
-            "COPY src ./src\n"
+            f"COPY {copy_src} .\n"
             "RUN mvn -B -DskipTests package\n"
             "FROM eclipse-temurin:21-jre-alpine\n"
             "WORKDIR /app\n"
@@ -254,7 +259,75 @@ def _detect_and_generate_dockerfile(context_path: Path) -> tuple[str, bool]:
             is_server,
         )
 
-    if any(context_path.glob("*.py")):
+    go_matches = _find_files(context_path, "go.mod")
+    if go_matches:
+        go_mod = go_matches[0]
+        app_dir = go_mod.parent
+        rel_dir = app_dir.relative_to(context_path).as_posix()
+        sub_prefix = "" if rel_dir == "." else f"{rel_dir}/"
+        copy_src = "." if rel_dir == "." else rel_dir
+        evidence = _read_text_safe(go_mod)
+        for go_file in _find_files(app_dir, "*.go")[:10]:
+            evidence += "\n" + _read_text_safe(go_file)
+        is_server = bool(_GO_SERVER_RE.search(evidence))
+        expose_line = "EXPOSE 8080\n" if is_server else ""
+        return (
+            "FROM golang:1.24-alpine AS build\n"
+            "WORKDIR /app\n"
+            f"COPY {sub_prefix}go.* ./\n"
+            "RUN go mod download\n"
+            f"COPY {copy_src} .\n"
+            "RUN go build -o /app/server ./...\n"
+            "FROM alpine:3.20\n"
+            "WORKDIR /app\n"
+            "COPY --from=build /app/server /app/server\n"
+            f"{expose_line}"
+            'CMD ["/app/server"]\n',
+            is_server,
+        )
+
+    makefile_matches = _find_files(context_path, "Makefile")
+    c_matches = _find_files(context_path, "*.c")
+    if c_matches or makefile_matches:
+        marker = c_matches[0] if c_matches else makefile_matches[0]
+        app_dir = marker.parent
+        rel_dir = app_dir.relative_to(context_path).as_posix()
+        copy_src = "." if rel_dir == "." else rel_dir
+        evidence = "\n".join(_read_text_safe(p) for p in c_matches[:10])
+        is_server = bool(_C_SERVER_RE.search(evidence))
+        expose_line = "EXPOSE 8080\n" if is_server else ""
+        build_step = (
+            "RUN if [ -f Makefile ]; then make && "
+            "if [ -f app ]; then cp app /out/app; else "
+            "gcc -Wall -Wextra $(find . -name '*.c') -o /out/app; fi; "
+            "else gcc -Wall -Wextra $(find . -name '*.c') -o /out/app; fi\n"
+        )
+        return (
+            "FROM gcc:14 AS build\n"
+            "WORKDIR /app\n"
+            "RUN mkdir -p /out\n"
+            f"COPY {copy_src} .\n"
+            f"{build_step}"
+            "FROM debian:bookworm-slim\n"
+            "WORKDIR /app\n"
+            "COPY --from=build /out/app /app/app\n"
+            f"{expose_line}"
+            'CMD ["/app/app"]\n',
+            is_server,
+        )
+
+    html_matches = _find_files(context_path, "*.html")
+    if html_matches:
+        html_dir = html_matches[0].parent.relative_to(context_path).as_posix()
+        copy_src = "." if html_dir == "." else html_dir
+        return (
+            "FROM nginx:alpine\n"
+            f"COPY {copy_src} /usr/share/nginx/html\n"
+            "EXPOSE 80\n",
+            True,
+        )
+
+    if _find_files(context_path, "*.py"):
         return (
             "FROM python:3.12-slim\n"
             "WORKDIR /app\n"

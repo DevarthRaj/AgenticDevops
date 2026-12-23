@@ -33,10 +33,11 @@ from uuid import uuid4
 from shared.config import Settings, get_settings
 
 try:
-    from github import Github, GithubException
+    from github import Github, GithubException, InputGitTreeElement
 except ImportError:  # pragma: no cover - optional until PyGithub is installed
     Github = None  # type: ignore[assignment]
     GithubException = Exception  # type: ignore[assignment,misc]
+    InputGitTreeElement = None  # type: ignore[assignment]
 
 __all__ = ["GitHubAdapter", "GitHubIntegrationError"]
 
@@ -274,36 +275,32 @@ class GitHubAdapter:
             return self._dry_run_sha(repo_name, target, files, message)
 
         repo = self._request("get repository", self.client.get_repo, repo_name)
-        last_sha = ""
-        for file_path, content in files.items():
-            try:
-                existing = repo.get_contents(file_path, ref=target)
-            except GithubException as exc:
-                if getattr(exc, "status", None) != 404:
-                    raise GitHubIntegrationError(
-                        f"GitHub get contents failed for {file_path!r}: {exc}"
-                    ) from exc
-                result = self._request(
-                    f"create file {file_path!r}",
-                    repo.create_file,
-                    path=file_path,
-                    message=message,
-                    content=content,
-                    branch=target,
-                )
-            else:
-                result = self._request(
-                    f"update file {file_path!r}",
-                    repo.update_file,
-                    path=file_path,
-                    message=message,
-                    content=content,
-                    sha=existing.sha,
-                    branch=target,
-                )
-            last_sha = str(result["commit"].sha)
-
-        return last_sha
+        ref = self._request("get branch ref", repo.get_git_ref, f"heads/{target}")
+        base_commit = self._request("get base commit", repo.get_git_commit, ref.object.sha)
+        elements = [
+            InputGitTreeElement(
+                path=file_path.replace("\\", "/").lstrip("/"),
+                mode="100644",
+                type="blob",
+                content=content,
+            )
+            for file_path, content in files.items()
+        ]
+        new_tree = self._request(
+            "create git tree",
+            repo.create_git_tree,
+            elements,
+            base_tree=base_commit.tree,
+        )
+        new_commit = self._request(
+            "create git commit",
+            repo.create_git_commit,
+            message,
+            new_tree,
+            [base_commit],
+        )
+        self._request("update branch ref", ref.edit, new_commit.sha)
+        return str(new_commit.sha)
 
     def open_pull_request(
         self,

@@ -20,7 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from integrations.github_client import GitHubAdapter
 from shared.config import DEFAULT_OPENROUTER_API_KEY, Settings, get_settings
-from shared.llm_client import OpenRouterClient
+from shared.llm_client import OpenRouterClient, StructuredOutputError, strip_markdown_fences
 from shared.schemas import AgentOpsState, PlanArtifact, PullRequestArtifact
 
 __all__ = [
@@ -506,7 +506,53 @@ _CI_WORKFLOWS: dict[str, str] = {
         "      - name: Run tests\n"
         "        run: dart test\n"
     ),
+    "static": _CI_HEADER
+    + (
+        "jobs:\n"
+        "  validate:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - uses: actions/checkout@v4\n"
+        "      - uses: actions/setup-node@v4\n"
+        "        with:\n"
+        '          node-version: "22"\n'
+        "      - name: Validate static files exist\n"
+        "        run: |\n"
+        '          test -n "$(find . -name \'*.html\' -not -path \'./.git/*\' | head -n 1)"\n'
+        "      - name: Check JS syntax\n"
+        "        run: |\n"
+        "          for f in $(find . -name '*.js' -not -path './.git/*'); do\n"
+        '            node --check "$f"\n'
+        "          done\n"
+        "      - name: Check HTML syntax\n"
+        "        run: |\n"
+        '          python3 -c "from html.parser import HTMLParser; '
+        "from pathlib import Path; "
+        "[HTMLParser().feed(p.read_text(encoding='utf-8')) "
+        "for p in Path('.').rglob('*.html') if '.git' not in p.parts]\"\n"
+    ),
 }
+
+
+class FileManifestEntry(BaseModel):
+    """Single file entry in the two-stage generation fallback manifest."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    path: str = Field(min_length=1)
+    purpose: str = ""
+
+
+class CodeManifest(BaseModel):
+    """Lightweight manifest used when single-call code generation truncates."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    branch_name: str = Field(min_length=1)
+    commit_message: str = Field(min_length=1)
+    pr_title: str = Field(min_length=1)
+    pr_body: str = ""
+    files: list[FileManifestEntry] = Field(default_factory=list)
 
 
 class GeneratedCodePlan(BaseModel):
@@ -579,9 +625,46 @@ def _build_ci_workflow(language: str) -> str:
     """Return a GitHub Actions workflow YAML template for ``language``."""
     normalized = (language or "").strip().lower()
     if normalized not in _CI_WORKFLOWS:
-        allowed = ", ".join(SUPPORTED_LANGUAGES)
+        allowed = ", ".join((*SUPPORTED_LANGUAGES, "static"))
         raise ValueError(f"Unsupported language {language!r}; expected one of: {allowed}")
     return _CI_WORKFLOWS[normalized]
+
+
+def _has_filename(files: dict[str, str], target: str) -> bool:
+    return any(PurePosixPath(p.replace("\\", "/")).name.lower() == target for p in files)
+
+
+def _is_static_web_project(files: dict[str, str]) -> bool:
+    """True when files form a static HTML/CSS/JS site with no package manager manifest."""
+    if _has_filename(files, "package.json") or _has_filename(files, "requirements.txt"):
+        return False
+    if _has_filename(files, "pyproject.toml"):
+        return False
+    other_manifests = {
+        "go.mod",
+        "pom.xml",
+        "build.gradle",
+        "build.gradle.kts",
+        "cargo.toml",
+        "gemfile",
+        "composer.json",
+        "package.swift",
+        "pubspec.yaml",
+        "cmakelists.txt",
+    }
+    has_html_or_css = False
+    for raw_path in files:
+        path = PurePosixPath(raw_path.replace("\\", "/"))
+        if path.name.lower() in other_manifests or path.suffix.lower() in {".csproj", ".sln"}:
+            return False
+        if path.suffix.lower() in {".html", ".htm", ".css"}:
+            has_html_or_css = True
+    return has_html_or_css
+
+
+def _uses_npm(workflow_yaml: str) -> bool:
+    lowered = workflow_yaml.lower()
+    return any(cmd in lowered for cmd in ("npm install", "npm ci", "npm test"))
 
 
 def _slugify(value: str, *, fallback: str = "change", max_length: int = 48) -> str:
@@ -835,10 +918,22 @@ class CodeAgent:
             code_plan = self._generate_with_llm(plan_text, repo_files, detected_language)
 
         files = dict(code_plan.files)
-        ci_language = _detect_language({**repo_files, **files}, plan_text)
-        if not files.get(CI_WORKFLOW_PATH, "").strip():
-            if code_plan.ci_workflow_yaml.strip():
+        combined_files = {**repo_files, **files}
+        ci_language = _detect_language(combined_files, plan_text)
+        has_package_json = _has_filename(combined_files, "package.json")
+        is_static_web = _is_static_web_project(combined_files)
+        if is_static_web:
+            candidate_ci = files.get(CI_WORKFLOW_PATH, "") or code_plan.ci_workflow_yaml
+            if not candidate_ci.strip() or _uses_npm(candidate_ci):
+                files[CI_WORKFLOW_PATH] = _build_ci_workflow("static")
+            elif not files.get(CI_WORKFLOW_PATH, "").strip():
                 files[CI_WORKFLOW_PATH] = code_plan.ci_workflow_yaml
+        elif not files.get(CI_WORKFLOW_PATH, "").strip():
+            custom_ci = code_plan.ci_workflow_yaml.strip()
+            if custom_ci and (has_package_json or not _uses_npm(custom_ci)):
+                files[CI_WORKFLOW_PATH] = code_plan.ci_workflow_yaml
+            elif ci_language == "node" and not has_package_json:
+                files[CI_WORKFLOW_PATH] = _build_ci_workflow("static")
             else:
                 files[CI_WORKFLOW_PATH] = _build_ci_workflow(ci_language)
 
@@ -943,20 +1038,74 @@ class CodeAgent:
             "always use current LTS runtimes compatible with Ubuntu 26.04 (ubuntu-latest): "
             "Python ['3.11', '3.12'] (never 3.9 or older), Node.js ['20', '22'] (never 16 or 18), "
             "Java '21' or '17' (never 8), Go '1.24', and set strategy.fail-fast: false.\n"
-            "Always include a working, production-ready Dockerfile at the repository root "
-            "with an explicit EXPOSE <port> instruction tailored to the language, web framework, "
-            "or script you generated (for non-server CLI/library scripts, omit EXPOSE and set "
-            "a sensible CMD).\n"
+            "Every generated project—regardless of language (HTML/JS, Python, Node.js, "
+            "Java, C/C++, Go, etc.)—MUST include a complete, multi-stage production "
+            "Dockerfile at the repository root exposing the app's HTTP port with EXPOSE "
+            "<port> (or running the compiled binary/server if non-HTTP) so CI/CD never "
+            "needs to guess the stack.\n"
             "Only modify or add files needed for the plan. Do not include secrets "
             "or credentials.\n\n"
             f"## Approved Plan\n{plan_text}\n\n"
             f"## Existing Repository Files\n{context}"
         )
-        return self.llm.structured(
-            prompt,
-            GeneratedCodePlan,
+        try:
+            return self.llm.structured(
+                prompt,
+                GeneratedCodePlan,
+                task="plan",
+            )
+        except StructuredOutputError:
+            return self._generate_two_stage(plan_text, repo_files, language_guidance)
+
+    def _generate_two_stage(
+        self,
+        plan_text: str,
+        repo_files: dict[str, str],
+        language_guidance: str,
+    ) -> GeneratedCodePlan:
+        """Fallback when single-response JSON truncates: manifest first, then per-file."""
+        context = _format_repo_context(repo_files)
+        manifest_prompt = (
+            "You are the AgentOps Code Agent. Plan the files needed to implement the "
+            "approved plan below.\n"
+            f"{language_guidance}\n"
+            "Return ONLY a lightweight manifest with branch_name, commit_message, "
+            "pr_title, pr_body, and files (a list of {path, purpose} objects). "
+            "MUST include a root `Dockerfile` entry in files (complete, multi-stage "
+            "production Dockerfile exposing the app's HTTP port or running the compiled "
+            "binary/server). Do NOT include file contents in this step.\n\n"
+            f"## Approved Plan\n{plan_text}\n\n"
+            f"## Existing Repository Files\n{context}"
+        )
+        manifest = self.llm.structured(
+            manifest_prompt,
+            CodeManifest,
             task="plan",
-            max_tokens=8192,
+        )
+        generated_files: dict[str, str] = {}
+        manifest_listing = "\n".join(
+            f"- {entry.path}: {entry.purpose}" for entry in manifest.files
+        )
+        for entry in manifest.files:
+            rel_path = entry.path.replace("\\", "/").lstrip("/").strip()
+            if not rel_path or ".." in PurePosixPath(rel_path).parts:
+                continue
+            file_prompt = (
+                f"Generate the complete contents for `{rel_path}`.\n"
+                f"Purpose: {entry.purpose}\n"
+                f"Project files:\n{manifest_listing}\n\n"
+                f"## Approved Plan\n{plan_text}\n\n"
+                "Reply with ONLY the raw file content (no commentary)."
+            )
+            raw_content = self.llm.complete(file_prompt, task="plan")
+            generated_files[rel_path] = strip_markdown_fences(raw_content) + "\n"
+
+        return GeneratedCodePlan(
+            branch_name=manifest.branch_name,
+            commit_message=manifest.commit_message,
+            pr_title=manifest.pr_title,
+            pr_body=manifest.pr_body,
+            files=generated_files,
         )
 
 

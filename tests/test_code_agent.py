@@ -423,3 +423,72 @@ def test_code_node_honours_state_dry_run_flag(monkeypatch: pytest.MonkeyPatch) -
     artifact = PullRequestArtifact.model_validate(result["pr_artifact"])
     assert artifact.branch_name == "feat/agops-101-add-health-endpoint"
     assert artifact.ci_status == "pending"
+
+
+def test_code_agent_falls_back_to_two_stage_generation_on_truncation() -> None:
+    from agents.code_agent.coder import CodeManifest, FileManifestEntry
+    from shared.llm_client import StructuredOutputError
+
+    github = RecordingGitHub(repo_files={})
+    llm = Mock()
+    llm.structured.side_effect = [
+        StructuredOutputError("truncated JSON"),
+        CodeManifest(
+            branch_name="feat/static-site",
+            commit_message="feat: add landing page",
+            pr_title="Add landing page",
+            pr_body="Two-stage generation.",
+            files=[
+                FileManifestEntry(path="index.html", purpose="Main page"),
+                FileManifestEntry(path="styles.css", purpose="Page styling"),
+                FileManifestEntry(path="app.js", purpose="Interactivity"),
+            ],
+        ),
+    ]
+    llm.complete.side_effect = [
+        "```html\n<!doctype html><html><body>Hi</body></html>\n```",
+        "```css\nbody { color: #111; }\n```",
+        "```javascript\nconsole.log('ready');\n```",
+    ]
+    agent = CodeAgent(github=github, dry_run=False, llm=llm)
+
+    artifact = agent.run({"requirement": "Build a static landing page"})
+
+    assert artifact.ci_status == "pending"
+    assert llm.structured.call_count == 2
+    assert llm.complete.call_count == 3
+    assert github.committed_files["index.html"].startswith("<!doctype html>")
+    assert "body { color: #111; }" in github.committed_files["styles.css"]
+    assert "console.log('ready');" in github.committed_files["app.js"]
+    ci_yaml = github.committed_files[CI_WORKFLOW_PATH]
+    assert isinstance(yaml.safe_load(ci_yaml), dict)
+    assert "npm install" not in ci_yaml
+    assert "npm test" not in ci_yaml
+    assert "node --check" in ci_yaml
+
+
+def test_code_agent_overrides_npm_ci_for_static_html_site() -> None:
+    github = RecordingGitHub(repo_files={})
+    llm = Mock()
+    llm.structured.return_value = GeneratedCodePlan(
+        branch_name="feat/static-override",
+        commit_message="feat: add static app",
+        pr_title="Add static app",
+        pr_body="Static HTML/CSS/JS.",
+        files={
+            "index.html": "<!doctype html><html><body>Hello</body></html>\n",
+            "app.js": "console.log('ok');\n",
+        },
+        ci_workflow_yaml=(
+            "name: Bad\non: [push]\njobs:\n  t:\n    steps:\n      - run: npm install\n"
+        ),
+    )
+    agent = CodeAgent(github=github, dry_run=False, llm=llm)
+
+    agent.run({"requirement": "Build a portfolio site"})
+
+    ci_yaml = github.committed_files[CI_WORKFLOW_PATH]
+    assert "npm install" not in ci_yaml
+    assert "npm test" not in ci_yaml
+    assert "node --check" in ci_yaml
+    assert "HTMLParser" in ci_yaml

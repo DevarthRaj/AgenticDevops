@@ -235,6 +235,67 @@ def test_commit_files_rejects_blank_branch(adapter: GitHubAdapter) -> None:
         adapter.commit_files("  ", {"a.py": "x = 1\n"}, "msg")
 
 
+def test_commit_files_live_uses_single_atomic_git_tree_commit(
+    monkeypatch: pytest.MonkeyPatch, settings: Settings
+) -> None:
+    captured_elements: list[dict] = []
+
+    class FakeTreeElement:
+        def __init__(self, *, path: str, mode: str, type: str, content: str) -> None:
+            record = {"path": path, "mode": mode, "type": type, "content": content}
+            captured_elements.append(record)
+            self.record = record
+
+    monkeypatch.setattr("integrations.github_client.InputGitTreeElement", FakeTreeElement)
+
+    ref = Mock()
+    ref.object = SimpleNamespace(sha="base-sha-123")
+    base_commit = SimpleNamespace(tree="base-tree-obj")
+    new_commit = SimpleNamespace(sha="new-commit-sha-456")
+
+    repo = Mock()
+    repo.get_git_ref.return_value = ref
+    repo.get_git_commit.return_value = base_commit
+    repo.create_git_tree.return_value = "new-tree-obj"
+    repo.create_git_commit.return_value = new_commit
+
+    adapter = GitHubAdapter(settings=settings, dry_run=False)
+    adapter.client = Mock()
+    adapter.client.get_repo.return_value = repo
+
+    files = {
+        "app/main.py": "print('hello')\n",
+        ".github/workflows/ci.yml": "name: CI\n",
+    }
+    sha = adapter.commit_files("feat/atomic", files, "feat: atomic commit", "acme/demo")
+
+    assert sha == "new-commit-sha-456"
+    repo.get_git_ref.assert_called_once_with("heads/feat/atomic")
+    repo.get_git_commit.assert_called_once_with("base-sha-123")
+    assert len(captured_elements) == 2
+    assert captured_elements[0] == {
+        "path": "app/main.py",
+        "mode": "100644",
+        "type": "blob",
+        "content": "print('hello')\n",
+    }
+    assert captured_elements[1] == {
+        "path": ".github/workflows/ci.yml",
+        "mode": "100644",
+        "type": "blob",
+        "content": "name: CI\n",
+    }
+    repo.create_git_tree.assert_called_once()
+    assert repo.create_git_tree.call_args.kwargs == {"base_tree": "base-tree-obj"}
+    repo.create_git_commit.assert_called_once_with(
+        "feat: atomic commit", "new-tree-obj", [base_commit]
+    )
+    ref.edit.assert_called_once_with("new-commit-sha-456")
+    repo.get_contents.assert_not_called()
+    repo.create_file.assert_not_called()
+    repo.update_file.assert_not_called()
+
+
 # ----------------------------------------------------------- open_pull_request
 
 

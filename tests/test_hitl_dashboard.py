@@ -69,3 +69,22 @@ def test_retry_planning_after_provider_failure_reuses_clarification(tmp_path):
             assert client.post(base + "/retry-planning").status_code == 409
     finally:
         workflow.close()
+
+
+def test_service_status_reports_openrouter_live_for_ollama_with_live_planning(tmp_path):
+    from hitl_dashboard.app import service_status
+
+    settings = Settings(
+        _env_file=None,
+        sqlite_db_path=str(tmp_path / "ollama.db"),
+        openrouter_api_key="ollama",
+        openrouter_base_url="http://localhost:11434/v1",
+        agentops_live_planning=True,
+    )
+    workflow = Workflow(settings=settings)
+    try:
+        status = service_status(workflow)
+        assert status["OPENROUTER_API_KEY"] == "configured"
+        assert status["OpenRouter"] == "live"
+    finally:
+        workflow.close()
