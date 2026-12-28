@@ -14,8 +14,11 @@ from __future__ import annotations
 from functools import lru_cache
 from typing import Literal
 
+from dotenv import load_dotenv
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+load_dotenv()
 
 # Agent relationship modes.
 #
@@ -60,6 +63,11 @@ class Settings(BaseSettings):
     jira_api_token: str = ""
     jira_project_key: str = Field(default=DEFAULT_JIRA_PROJECT_KEY, min_length=1)
 
+    # --- GitHub & Docker (Track B Code and CI/CD agents) ---
+    github_token: str = ""
+    github_repo: str = ""
+    docker_deploy_enabled: bool = False
+
     # --- Orchestrator persistence ---
     sqlite_db_path: str = DEFAULT_SQLITE_DB_PATH
 
@@ -72,6 +80,7 @@ class Settings(BaseSettings):
 
     # --- Isolation switch ---
     agentops_mode: AgentOpsMode = "standalone"
+    agentops_live_planning: bool = False
 
     @property
     def is_standalone(self) -> bool:

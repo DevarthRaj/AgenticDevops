@@ -12,7 +12,7 @@ orchestrator's Plan -> Code -> Validate -> Deploy -> Monitor graph.
 from __future__ import annotations
 
 from enum import Enum
-from typing import TypedDict
+from typing import Any, TypedDict
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -165,8 +165,11 @@ class AgentOpsState(TypedDict, total=False):
     clarifications: str
     plan: PlanArtifact | None
     pull_request: PullRequestArtifact | None
+    pr_artifact: dict[str, Any] | None
     deployment: DeploymentArtifact | None
     incident: IncidentReport | None
+    repo_url: str
+    dry_run: bool
     current_gate: GateType | None
     status: WorkflowStatus
     review_comments: str
@@ -178,6 +181,9 @@ def initial_state(
     thread_id: str,
     requirement: str,
     source_type: str = "feature",
+    *,
+    repo_url: str = "",
+    dry_run: bool = False,
 ) -> AgentOpsState:
     """Build the entry state for a new requirement.
 
@@ -191,8 +197,11 @@ def initial_state(
         clarifications="",
         plan=None,
         pull_request=None,
+        pr_artifact=None,
         deployment=None,
         incident=None,
+        repo_url=repo_url,
+        dry_run=dry_run,
         current_gate=None,
         status=WorkflowStatus.PLANNING,
         review_comments="",
